@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.9.4 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9.5 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
@@ -25,18 +25,20 @@
 <h2><?= $e($preview['title']) ?></h2>
 <p><a href="<?= $e($preview['url']) ?>">View original page</a></p>
 <?php if ($preview['resolved_url']!==$preview['url']): ?><p>Resolved page: <a href="<?= $e($preview['resolved_url']) ?>"><?= $e($preview['resolved_url']) ?></a></p><?php endif; ?>
-<?php if ($preview['embeds']): ?><h3>External embeds require review</h3><p>No source iframe will be imported. Approved TimelineJS embeds use a descriptive external link because this importer has no secure native Omeka S rendering block for them. Unsupported content is not preserved.</p><ul><?php foreach ($preview['embeds'] as $embed): ?><li><?= $e($embed['provider']) ?> — <?= $e($embed['title']) ?> — <?= $embed['valid']?'Validated link fallback: '. $e($embed['url']):'Not imported: '.$e($embed['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
+<?php if ($preview['embeds']): ?><h3>External embeds require review</h3><p>No source iframe will be imported. Validated TimelineJS and Internet Archive videos use descriptive external links because this importer has no secure native Omeka S rendering block for them. Unsupported content is not preserved.</p><ul><?php foreach ($preview['embeds'] as $embed): ?><li><?= $e($embed['provider']) ?> — <?= $e($embed['title']) ?> — <?= $embed['valid']?'Validated link fallback: '. $e($embed['url']):'Not imported: '.$e($embed['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
+<?php foreach ($preview['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
 <p>Detected container: <code><?= $e($preview['selector']) ?></code>. Candidate blocks: <?= count($preview['blocks']) ?>. Broad containers may include navigation; extraction is not yet verified. Up to 50 blocks are shown.</p>
 <?php foreach ($preview['blocks'] as $i=>$b): ?>
 <section style="margin:1em 0;padding:1em;border:1px solid #ccc;overflow-wrap:anywhere">
 <h3>Block <?= $i+1 ?></h3>
 <p>Layout classes: <?= $e($b['layout'] ?: '(none)') ?></p>
 <p>Layout settings: <?= $e(implode('; ', $b['settings']) ?: '(none detected)') ?></p>
-<h4>Image attachments (<?= count($b['attachments']) ?>)</h4>
+<h4>Media attachments (<?= count($b['attachments']) ?>)</h4>
 <?php foreach ($b['attachments'] as $attachment): ?>
-<p>Original item: <?= $e($attachment['id'] ?? 'Not detected') ?> — Caption: <?= $e($attachment['caption'] === null ? '(not uniquely associated)' : ($attachment['caption'] === '' ? '(no caption)' : $attachment['caption'])) ?> — Image class: <?= $e($attachment['class'] ?: '(none)') ?> — Alt: <?= $e($attachment['alt'] === null ? '(missing)' : ($attachment['alt'] === '' ? '(empty)' : $attachment['alt'])) ?><br>Source image path: <?= $e($attachment['path']) ?></p>
+<p><?= $e(strtoupper($attachment['type'] ?? 'image')) ?> — Original item: <?= $e($attachment['id'] ?? 'Not detected') ?> — Caption: <?= $e($attachment['caption'] === null ? '(not uniquely associated)' : ($attachment['caption'] === '' ? '(no caption)' : $attachment['caption'])) ?><?php if (($attachment['type'] ?? 'image') === 'image'): ?> — Image class: <?= $e($attachment['class'] ?: '(none)') ?> — Alt: <?= $e($attachment['alt'] === null ? '(missing)' : ($attachment['alt'] === '' ? '(empty)' : $attachment['alt'])) ?><?php endif; ?><br>Source path: <?= $e($attachment['path']) ?></p>
 <?php endforeach; ?>
-<p>Item matches identify parent items only; exact media selection is not yet verified.</p>
+<?php foreach ($b['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>
+<p>Item link matches identify candidate parent items; exact local media selection is shown in preflight diagnostics.</p>
 <h4>Text preview</h4><p style="white-space:pre-wrap"><?= $e($b['text']) ?></p>
 <h4>Images (<?= count($b['images']) ?>)</h4>
 <ul><?php foreach ($b['images'] as $img): ?><li><?= $e($img['src']) ?> — Alt: <?= $e($img['hasAlt'] ? ($img['alt'] ?: '(empty)') : '(missing)') ?></li><?php endforeach; ?></ul>
@@ -73,17 +75,19 @@
 <section>
 <h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a>
 <?php foreach ($row['embeds']??[] as $embed): ?><p>External embed: <?= $e($embed['provider']) ?> — <?= $embed['valid']?'validated link fallback':'unsupported; content not imported' ?> — <?= $e($embed['title']) ?><?php if (!$embed['valid']): ?> — <?= $e($embed['reason']) ?><?php endif; ?></p><?php endforeach; ?>
+<?php foreach ($row['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
+<?php foreach ($row['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>
 <?php if ($row['error']): ?>
 <p>Blocked: <?= $e($row['error']) ?></p>
 <?php if ($row['media_resolution_status']): ?>
-<p><?= $row['media_resolution_status']==='ambiguous'?'Ambiguous media candidates':'Missing media match' ?><?php if ($row['local_item_id']): ?> — local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$row['local_item_id'],'action'=>'show'])) ?>"><?= $e($row['local_item_id']) ?></a><?php endif; ?><?php if ($row['media_candidates']): ?> — candidate media: <?php foreach ($row['media_candidates'] as $candidateId): ?><a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidateId,'action'=>'show'])) ?>"><?= $e($candidateId) ?></a> <?php endforeach; ?><?php else: ?> — no candidate media IDs<?php endif; ?></p>
+<p><?= $e(strtoupper($row['media_type'] ?? 'media')) ?> <?= $row['media_resolution_status']==='ambiguous'?'has ambiguous media candidates':'has no exact media match' ?><?php if ($row['local_item_id']): ?> — local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$row['local_item_id'],'action'=>'show'])) ?>">Local item <?= $e($row['local_item_id']) ?></a><?php endif; ?><?php if ($row['media_candidates']): ?> — candidate media: <?php foreach ($row['media_candidates'] as $candidateId): ?><a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidateId,'action'=>'show'])) ?>"><?= $e($candidateId) ?></a> <?php endforeach; ?><?php else: ?> — no candidate media IDs<?php endif; ?></p>
 <?php endif; ?>
 <?php else: ?>
 <p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p>
 <?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?>
 <?php endif; ?>
 <?php foreach ($row['media_resolutions']??[] as $resolution): ?>
-<p>Original item <?= $e($resolution['remote_item_id']) ?> — <?= $e($resolution['method']) ?> — selected media <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$resolution['media_id'],'action'=>'show'])) ?>"><?= $e($resolution['media_id']) ?></a></p>
+<p><?= $e(strtoupper($resolution['type'] ?? 'image')) ?> — original item <?= $e($resolution['remote_item_id']) ?> — <?= $e($resolution['method']) ?> — selected media <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$resolution['media_id'],'action'=>'show'])) ?>"><?= $e($resolution['media_id']) ?></a></p>
 <?php endforeach; ?>
 <?php if (!$row['error']): ?>
 <?php foreach ($row['plan']['blocks'] as $b): ?>

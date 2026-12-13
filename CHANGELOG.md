@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.9.5 (experimental)
+
+- Recognize Omeka Classic PdfEmbed PDF.js viewer URLs only on the source host and approved paths. Decode and validate the underlying same-host original PDF URL, discard its query parameters, and resolve it only through the mapped Classic item, owned local media, exact file metadata/source matching, and verified PDF MIME types. Attach PDFs using native Omeka S media blocks; never migrate the obsolete viewer or link to potentially expiring document URLs. Missing, ambiguous, or unverified PDF matches block import.
+- Extend provider-specific iframe validation to HTTPS `archive.org/embed/IDENTIFIER`. Preserve video order, captions, attribution, and narrative in accessible external-link fallbacks. Require explicit administrator review and continue to prohibit iframe rendering.
+- Associate captions with image, PDF, and external video occurrences; accept file-text blocks containing validated PDFs or supported external videos without images. Show media type and exact/unresolved media matching diagnostics in preflight.
+- Add synthetic PDF/video fixtures and tests for provider/path validation, encoded file parameters, signed URL removal, MIME and ownership checks, exact/ambiguous/missing matches, caption association, ordering, video-only blocks, and regression protections.
+- Increment the administrative version label and source request user agent to 0.0.9.5.
+- Omeka S Test Center verification remains outstanding for native PDF media rendering, real Classic Importer mappings and MIME values, Internet Archive link behavior, captions, page creation, and navigation.
+
 ## 0.0.9.4 (experimental)
 
 - Preserve reference text when Omeka strips internal footnote anchors, replacing fragment links with clearly labeled original-page links after validating both the source targets and the configured purifier's output. Missing, unsafe, duplicate, colliding, or unpreservable references block import; empty destinations without adjacent reference text block the fallback. Safe page-specific IDs and local links remain in use when the existing purifier permits them.
