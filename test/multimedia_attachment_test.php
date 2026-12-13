@@ -21,7 +21,9 @@ function multimediaFailure($callback,$status,$message) {
 class MultimediaDatabase {
     public $localPdfCandidates=[];
     public $pdfMappings=[];
+    public $queries=[];
     public function fetchAllAssociative($sql,$params) {
+        $this->queries[]=[$sql,$params];
         if (str_contains($sql,'FROM media m')) return $this->localPdfCandidates;
         if (str_contains($sql,'r.item_id = ?')) return $this->pdfMappings;
         return [['item_id'=>700]];
@@ -75,6 +77,16 @@ class MultimediaController extends IndexController {
         return $this->records;
     }
 }
+class MultimediaBatchController extends MultimediaController {
+    public $pages=[];
+    protected function document($host,$path,&$resolvedPath=null) {
+        $resolvedPath=$path;
+        if (!isset($this->pages[$path])) throw new RuntimeException('Unexpected synthetic page.');
+        $doc=new DOMDocument();
+        $doc->loadHTML('<?xml encoding="UTF-8">'.$this->pages[$path],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        return $doc;
+    }
+}
 function multimediaController(array $localMedia,array $records=[]) {
     $item=new MultimediaItem(700);
     $media=[];
@@ -95,7 +107,7 @@ function directPdfController($sourceUrl,array $localRows,array $mappingRows,arra
     $controller=new MultimediaController($database,new MultimediaApi($item));
     $controller->records=$remoteFiles;
     $controller->html='<h1>Direct synthetic PDF</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"><div class="exhibit-item"><iframe title="Direct synthetic PDF" src="'.htmlspecialchars($sourceUrl,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"></iframe><div class="exhibit-item-caption">Direct PDF caption and attribution.</div></div><div class="exhibit-item"><iframe title="Synthetic Internet Archive video" src="https://archive.org/embed/synthetic-mixed-video"></iframe><div class="exhibit-item-caption">Mixed video caption.</div></div></div><p>Mixed PDF/video narrative in source order.</p></div></div>';
-    return [$controller,$item];
+    return [$controller,$item,$database];
 }
 function multimediaPlan($controller,$html=null) {
     if ($html!==null) $controller->html=$html;
@@ -226,6 +238,81 @@ $viewerWithoutItemLink='https://example.omeka.net/plugins/PdfEmbed/views/shared/
 $viewerController->html='<h1>Viewer without item link</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><iframe title="Historical proposal" src="'.htmlspecialchars($viewerWithoutItemLink,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"></iframe><div class="exhibit-item-caption">Viewer PDF caption.</div><p>Viewer PDF narrative.</p></div></div>';
 [$viewerPreview,$viewerPlan]=multimediaPlan($viewerController);
 multimediaCheck($viewerPreview['blocks'][0]['attachments'][0]['id']===null && $viewerPlan['media_resolutions'][0]['media_id']===1903,'PdfEmbed viewer without an explicit item link resolves the exact existing local PDF');
+
+$titlePdf='https://synthetic-bucket.s3.amazonaws.com/historical/proposal.pdf';
+$viewerPdf='https://synthetic.cloudfront.net/files/current.pdf';
+$titleRow=['media_id'=>1906,'item_id'=>700,'source'=>$titlePdf,'media_type'=>'application/pdf'];
+$titleRecord=pdfRecord('application/pdf',$titlePdf,$viewerPdf,42,910);
+$titleFixture=file_get_contents(__DIR__.'/fixtures/pdf-viewer-historical-title.html');
+[$titleController,,$titleDatabase]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+[$titlePreview,$titlePlan]=multimediaPlan($titleController,$titleFixture);
+multimediaCheck($titlePreview['blocks'][0]['attachments'][0]['historical_source']===$titlePdf && $titlePreview['blocks'][0]['attachments'][0]['src']===$viewerPdf,'relative viewer extracts the historical title and decoded current PDF identities');
+multimediaCheck($titlePlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1906,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original'],'historical title and current viewer identities select the native local PDF');
+multimediaCheck($titleController->queries===['/api/files?item=42&page=1&per_page=50'],'title matching queries only the mapped item Files API and never fetches either PDF');
+$mappingQueries=array_values(array_filter($titleDatabase->queries,fn($query)=>str_contains($query[0],'r.item_id = ?')));
+multimediaCheck(count($mappingQueries)===1 && $mappingQueries[0][1]===[700,'https://example.omeka.net/api','https://example.omeka.net/api/','item'],'historical title mapping lookup is restricted to the selected source endpoint and local parent');
+multimediaCheck(!str_contains(json_encode($titlePreview),'synthetic-secret') && !str_contains(json_encode($titlePlan),'synthetic-secret') && !str_contains(json_encode($titlePreview),'synthetic-key'),'signed viewer credentials never appear in preview or output');
+$titleMedia=array_values(array_filter($titlePlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck($titleMedia[0]['o:attachment'][0]['o:caption']==='Synthetic PDF caption and attribution.','historical title matching preserves the caption');
+$batchItem=new MultimediaItem(700);
+$batchItem->setMedia([new MultimediaMedia(1906,$titlePdf,$batchItem,'application/pdf')]);
+$batchDatabase=new MultimediaDatabase();
+$batchDatabase->localPdfCandidates=[$titleRow];
+$batchDatabase->pdfMappings=[['remote_id'=>42]];
+$batchController=new MultimediaBatchController($batchDatabase,new MultimediaApi($batchItem));
+$batchController->records=[$titleRecord];
+$batchController->pages=[
+    '/exhibits/show/synthetic'=>'<h1>Synthetic exhibit</h1><div id="content"><p>Exhibit introduction.</p><a href="/exhibits/show/synthetic/proposal">Proposal</a></div>',
+    '/exhibits/show/synthetic/proposal'=>$titleFixture,
+];
+$batchPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchPlan['blocked'] && $batchPlan['rows'][1]['media_resolutions'][0]['media_id']===1906,'batch preflight resolves the historical-title viewer to the existing native PDF');
+
+$titleCases=[
+    ['missing historical metadata',[pdfRecord('application/pdf','proposal.pdf',$viewerPdf,42,911)],'missing'],
+    ['different viewer metadata',[pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,912)],'missing'],
+    ['identities on separate files',[pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,913),pdfRecord('application/pdf','other.pdf',$viewerPdf,42,914)],'missing'],
+    ['ambiguous historical identity',[$titleRecord,pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,915)],'ambiguous'],
+    ['ambiguous viewer identity',[$titleRecord,pdfRecord('application/pdf','other.pdf',$viewerPdf,42,916)],'ambiguous'],
+    ['incorrect remote MIME',[pdfRecord('image/jpeg',$titlePdf,$viewerPdf,42,917)],'missing'],
+    ['incorrect remote ownership',[pdfRecord('application/pdf',$titlePdf,$viewerPdf,99,918)],'missing'],
+];
+$conflictingOriginals=$titleRecord;
+$conflictingOriginals['file_urls']['original']=[$viewerPdf,'https://synthetic.cloudfront.net/files/other.pdf'];
+$titleCases[]=['conflicting original URLs on one file',[$conflictingOriginals],'ambiguous'];
+foreach ($titleCases as [$label,$records,$status]) {
+    [$caseController]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],$records,[[1906,$titlePdf,'application/pdf']]);
+    multimediaFailure(fn()=>multimediaPlan($caseController,$titleFixture),$status,'historical title matching blocks '.$label);
+}
+[$titleMissingMapping]=directPdfController($viewerPdf,[$titleRow],[],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleMissingMapping,$titleFixture),'missing','historical title matching requires a source-endpoint mapping');
+multimediaCheck($titleMissingMapping->queries===[],'missing mapping prevents remote file lookups');
+[$titleAmbiguousMapping]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42],['remote_id'=>43]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleAmbiguousMapping,$titleFixture),'ambiguous','historical title matching requires a unique source-endpoint mapping');
+[$titleAmbiguousLocal]=directPdfController($viewerPdf,[$titleRow,['media_id'=>1907,'item_id'=>701,'source'=>$titlePdf,'media_type'=>'application/pdf']],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleAmbiguousLocal,$titleFixture),'ambiguous','historical title matching requires a unique local PDF source');
+[$titleBadMime]=directPdfController($viewerPdf,[array_merge($titleRow,['media_type'=>'image/jpeg'])],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'image/jpeg']]);
+multimediaFailure(fn()=>multimediaPlan($titleBadMime,$titleFixture),'missing','historical title matching requires local PDF MIME');
+[$titleBadOwner,$titleItem]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$titleItem->setMedia([new MultimediaMedia(1906,$titlePdf,new MultimediaItem(999),'application/pdf')]);
+try {
+    multimediaPlan($titleBadOwner,$titleFixture);
+    throw new RuntimeException('FAIL: wrong local owner was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'ownership'),'historical title matching verifies local media ownership');
+}
+[$titleLinkedMismatch]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$mismatchedItemFixture=str_replace('<iframe title=','<a href="/items/show/43">Other item</a><iframe title=',$titleFixture);
+multimediaFailure(fn()=>multimediaPlan($titleLinkedMismatch,$mismatchedItemFixture),'missing','an item link contradicting the historical source mapping blocks matching');
+[$badTitleController]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$badTitleFixture=str_replace($titlePdf,'https://user:synthetic-secret@synthetic-bucket.s3.amazonaws.com/historical/proposal.pdf',$titleFixture);
+try {
+    multimediaPlan($badTitleController,$badTitleFixture);
+    throw new RuntimeException('FAIL: unsafe historical title was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'invalid historical source URL') && !str_contains($e->getMessage(),'synthetic-secret'),'invalid title is blocked without disclosing credentials');
+}
+multimediaCheck(!$describePdfEmbed->invoke(null,'https://user:synthetic-secret@synthetic.cloudfront.net/files/current.pdf#page=2','example.omeka.net',$pdfPageUrl)['valid'],'fragment normalization cannot discard URL credentials');
 
 [$wrongEndpointController]=directPdfController($historicalPdf,[$historicalLocalRow],[],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
 try {
