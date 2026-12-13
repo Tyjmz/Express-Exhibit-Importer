@@ -30,6 +30,8 @@ class EmbedFixtureItem {
 }
 class EmbedFixtureMedia {
     public function id() { return 9; }
+    public function item() { return new EmbedFixtureItem(); }
+    public function source() { return 'https://example.omeka.net/files/synthetic-image.jpg'; }
 }
 class EmbedFixtureApiResponse {
     public function getContent() { return new EmbedFixtureItem(); }
@@ -44,6 +46,9 @@ class EmbedFixtureController extends IndexController {
         $doc=new DOMDocument();
         $doc->loadHTML($this->body,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
         return $doc;
+    }
+    protected function fileApiPage($host,$path) {
+        return [['id'=>11,'item'=>42,'original_filename'=>'synthetic-image.jpg','file_urls'=>['original'=>'https://example.omeka.net/files/synthetic-image.jpg']]];
     }
 }
 class EmbedBatchFixtureController extends IndexController {
@@ -128,7 +133,7 @@ checkEmbed(str_contains($html,'Open Synthetic timeline outside a content block')
 $batchController=new EmbedBatchFixtureController(new EmbedFixtureDatabase(),null);
 $root='/exhibits/show/example';
 $batchController->documents=[
-    $root=>file_get_contents(__DIR__.'/fixtures/exhibition-landing.html'),
+    $root=>file_get_contents(__DIR__.'/fixtures/exhibition-landing-with-timeline.html'),
     $root.'/first'=>file_get_contents(__DIR__.'/fixtures/unsupported-embed-only.html'),
     $root.'/second'=>file_get_contents(__DIR__.'/fixtures/timelinejs-embed.html'),
 ];
@@ -136,6 +141,9 @@ $batch=callPrivateEmbed($batchController,'batchPlan','example.omeka.net',$root,'
 checkEmbed($batch['blocked'] && str_contains($batch['rows'][1]['error'],'No importable substantive content remains'),'preflight blocks the candidate that would become an empty page');
 checkEmbed(count($batch['rows'][1]['embeds'])===1 && !$batch['rows'][1]['embeds'][0]['valid'],'preflight still reports the unsupported embed on the blocked row');
 checkEmbed($batch['requires_embed_review'],'preflight requires administrator review for other supported embeds in the batch');
+checkEmbed($batch['rows'][0]['plan']['requires_embed_review'],'landing-page embeds are included in batch administrator review');
+$landingHtml=$batch['rows'][0]['plan']['blocks'][1]['o:data']['html'];
+checkEmbed(str_contains($landingHtml,'Open Synthetic landing timeline'),'landing-page timeline retains a fallback link');
 
 echo "Embedded content tests passed\n";
 }
