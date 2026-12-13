@@ -1,0 +1,345 @@
+<?php
+namespace ExpressExhibitImporter\Controller;
+use Laminas\Mvc\Controller\AbstractActionController;
+use Laminas\View\Model\ViewModel;
+class IndexController extends AbstractActionController
+{
+    private $db;
+    private $api;
+    public function __construct($db, $api) { $this->db = $db; $this->api = $api; }
+    public function indexAction()
+    {
+        $source = trim((string)$this->params()->fromQuery('source', 'https://rnp.omeka.net'));
+        $remote = (string)$this->params()->fromQuery('remote_id', '308');
+        $mode = $this->params()->fromQuery('mode', '');
+         $siteId=0; $path=''; $batch = null; $batchCreated = []; $sites = []; $plan = null; $created = null; $token = '';
+        $navPlan = null; $navSaved = false; $error = null; $matches = []; $exhibits = []; $notes = []; $preview = null;
+        try {
+            if (!preg_match('~^https://([a-z0-9][a-z0-9-]*\.omeka\.net)/?$~iD', $source, $m)) {
+                throw new \RuntimeException('Enter an HTTPS Omeka.net site root (no path or API key).');
+            }
+            $host = strtolower($m[1]); $source = 'https://' . $host;
+            $session = new \Laminas\Session\Container('express_exhibit_importer');
+            if (!$session->token) $session->token = bin2hex(random_bytes(32));
+            $token = $session->token;
+            if (in_array($mode,['navigation','navigation-save'],true)) {
+                $path=$this->validExhibit((string)$this->params()->fromQuery('exhibit',''));
+                $save=$mode==='navigation-save';
+                $siteId=(int)($save?$this->params()->fromPost('site_id'):$this->params()->fromQuery('site_id',0));
+                foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[]=$site;
+                if ($siteId) {
+                    $site=$this->api->read('sites',$siteId)->getContent();
+                    if ($site->isPublic()) throw new \RuntimeException('Only private sites allowed.');
+                    $navPlan=$this->navigationPlan($host,$path,$source,$siteId);
+                    if ($save) {
+                        if (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes' || !hash_equals($navPlan['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Confirmation invalid or navigation changed. Preview again.');
+                        if ($navPlan['changed']) $this->api->update('sites',$siteId,['o:navigation'=>$navPlan['navigation']],[],['isPartial'=>true]);
+                        $navSaved=true; unset($session->token);
+                    }
+                }
+            } elseif (in_array($mode,['batch','batch-create'],true)) {
+                $path=$this->validExhibit((string)$this->params()->fromQuery('exhibit',''));
+                if (!preg_match('~^/exhibits/show/[^/]+$~D',$path)) throw new \RuntimeException('Select an exhibition root.');
+                $siteId=(int)($mode==='batch-create'?$this->params()->fromPost('site_id'):$this->params()->fromQuery('site_id',0));
+                foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[]=$site;
+                if ($siteId) {
+                    $site=$this->api->read('sites',$siteId)->getContent();
+                    if ($site->isPublic()) throw new \RuntimeException('Only private sites allowed.');
+                    if ($mode==='batch-create' && (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes')) throw new \RuntimeException('Invalid confirmation.');
+                    $batch=$this->batchPlan($host,$path,$source,$siteId);
+                    if ($mode==='batch-create') {
+                        if ($batch['blocked'] || !hash_equals($batch['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Preflight blocked or changed. Review again.');
+                        unset($session->token);
+                        foreach ($batch['rows'] as $row) {
+                            $p=$row['plan'];
+                            if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$p['slug']])) throw new \RuntimeException('Page conflict during creation.');
+                            $page=$this->api->create('site_pages',['o:site'=>['o:id'=>$siteId],'o:title'=>$row['title'],'o:slug'=>$p['slug'],'o:layout'=>'grid','o:layout_data'=>$p['layout_data'],'o:block'=>$p['blocks']])->getContent();
+                            $batchCreated[]=['id'=>$page->id(),'title'=>$row['title']];
+                        }
+                    }
+                }
+            } elseif ($mode === 'create') {
+                if (!$this->getRequest()->isPost() || !hash_equals($token, (string)$this->params()->fromPost('token',''))) throw new \RuntimeException('Invalid confirmation token. Return to preview.');
+                if ($this->params()->fromPost('confirm') !== 'yes') throw new \RuntimeException('Confirm page creation first.');
+                $path = (string)$this->params()->fromQuery('page','');
+                $preview = $this->preview($host,$this->validPage($path),$source);
+                $plan = $this->plan($preview);
+                if (!hash_equals($plan['fingerprint'], (string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Source or mapping changed. Preview again.');
+                $site = $this->api->read('sites',(int)$this->params()->fromPost('site_id'))->getContent();
+                if ($site->isPublic()) throw new \RuntimeException('Only private destination sites are allowed in this prototype.');
+                $slug = $plan['slug'];
+                if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id = ? AND slug = ?',[$site->id(),$slug])) throw new \RuntimeException('A page with this slug already exists. No page created.');
+                $created = $this->api->create('site_pages',['o:site'=>['o:id'=>$site->id()],'o:title'=>$preview['title'],'o:slug'=>$slug,'o:layout'=>'grid','o:layout_data'=>$plan['layout_data'],'o:block'=>$plan['blocks']])->getContent();
+                unset($session->token);
+            } elseif ($mode === 'match') {
+                if (!ctype_digit($remote) || (int)$remote < 1 || strlen($remote)>10) throw new \RuntimeException('Enter a positive original item ID.');
+                $matches = $this->db->fetchAllAssociative('SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?', [$source.'/api', $source.'/api/', 'item', (int)$remote]);
+            } elseif ($mode === 'discover') {
+                $queue = ['/exhibits']; $seen = []; $found = [];
+                while ($queue && count($seen)<10) {
+                    $path = array_shift($queue); if (isset($seen[$path])) continue; $seen[$path]=true;
+                    $doc = $this->document($host,$path);
+                    foreach ($doc->getElementsByTagName('a') as $a) {
+                        $p = $this->path($a->getAttribute('href'),$host);
+                        if ($p && preg_match('~^/exhibits/show/[^/?#]+/?$~D',$p)) {
+                            $p=rtrim($p,'/'); $label=trim($a->textContent); if ($label !== '' && !isset($found[$p])) $found[$p]=$label;
+                        } elseif ($p && preg_match('~^/exhibits(?:/browse)?/?\?page=[0-9]+$~D',$p) && !isset($seen[$p])) $queue[]=$p;
+                    }
+                }
+                if ($queue) $notes[]='Directory scan capped at 10 pages.';
+                foreach (array_slice($found,0,30,true) as $path=>$label) $exhibits[]=['title'=>$label,'url'=>$source.$path];
+                if (count($found)>30) $notes[]='Results capped at 30 exhibits.';
+                if (!$exhibits) $notes[]='No exhibit links detected. The directory may use a different layout.';
+             } elseif ($mode === 'preview') {
+                $path = (string)$this->params()->fromQuery('page','');
+                if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_%.-]+(?:/[a-zA-Z0-9_%.-]+)*/?$~D',$path) || preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)~',$path)) throw new \RuntimeException('Invalid exhibit page path.');
+                $preview = $this->preview($host,$path,$source);
+                try {
+                    $plan = $this->plan($preview);
+                    foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[] = $site;
+                } catch (\Throwable $e) { $notes[] = 'Creation unavailable: '.$e->getMessage(); }
+            } elseif ($mode === 'pages') {
+                $path = (string)$this->params()->fromQuery('exhibit','');
+                if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_%.-]+$~D',$path)) throw new \RuntimeException('Invalid exhibit path.');
+                $doc=$this->document($host,$path); $pages=[];
+                foreach ($doc->getElementsByTagName('a') as $a) {
+                    $p=$this->path($a->getAttribute('href'),$host);
+                    if ($p && strpos($p,$path.'/')===0 && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host)) {
+                        $label=trim($a->textContent); if ($label!=='' && !isset($pages[$p])) $pages[$p]=$label;
+                    }
+                }
+                foreach ($pages as $p=>$label) $exhibits[]=['title'=>$label,'url'=>$source.$p];
+                $notes[]='Page links are candidates in document order; hierarchy and completeness are not yet verified.';
+            }
+        } catch (\Throwable $e) { $error = $e instanceof \Doctrine\DBAL\Exception ? 'Mapping lookup failed. Verify Classic Importer is installed and its tables exist.' : $e->getMessage(); }
+        $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved'));
+        $view->setTemplate('express-exhibit-importer/admin/index/index'); return $view;
+    }
+    private function navigationPlan($host,$path,$source,$siteId)
+    {
+        $doc=$this->document($host,$path); $paths=[$path=>true];
+        foreach ($doc->getElementsByTagName('a') as $a) {
+            $p=$this->path($a->getAttribute('href'),$host);
+            if ($p && str_starts_with($p,$path.'/') && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host) && trim($a->textContent)!=='') $paths[rtrim($p,'/')]=true;
+        }
+        if (count($paths)<2 || count($paths)>12) throw new \RuntimeException('Navigation requires 1–11 discovered child pages.');
+        $rows=[]; $nodes=[];
+        foreach (array_keys($paths) as $p) {
+            $slug='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
+            $row=$this->db->fetchAssociative('SELECT id,title,is_public FROM site_page WHERE site_id=? AND slug=?',[$siteId,$slug]);
+            if (!$row) throw new \RuntimeException('Missing batch-imported page: '.$slug);
+            $rows[]=$row; $nodes[]=['type'=>'page','data'=>['id'=>(int)$row['id'],'is_public'=>(int)$row['is_public'],'label'=>''],'links'=>[]];
+        }
+        $root=array_shift($nodes); $root['links']=$nodes;
+        $raw=$this->db->fetchOne('SELECT navigation FROM site WHERE id=?',[$siteId]);
+        $nav=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
+        if (!is_array($nav)) throw new \RuntimeException('Invalid existing navigation.');
+        $ids=array_map(fn($r)=>(int)$r['id'],$rows);
+        $result=self::mergeNavigation($nav,$root,$ids);
+        return ['rows'=>$rows,'navigation'=>$result,'changed'=>$result!==$nav,'fingerprint'=>hash('sha256',json_encode([$siteId,$nav,$rows,$result],JSON_THROW_ON_ERROR))];
+    }
+    public static function mergeNavigation(array $nav,array $root,array $ids): array
+    {
+        $hits=[]; $walk=function($links) use (&$walk,&$hits,$ids) {
+            foreach ($links as $node) {
+                if (($node['type']??null)==='page' && in_array((int)($node['data']['id']??0),$ids,true)) $hits[]=(int)$node['data']['id'];
+                $walk($node['links']??[]);
+            }
+        }; $walk($nav);
+        if (!$hits) { $nav[]=$root; return $nav; }
+        // Preserve customized labels and unrelated children; never rearrange existing links.
+        foreach ($nav as $node) {
+            if (($node['type']??null)!=='page' || (int)($node['data']['id']??0)!==$ids[0]) continue;
+            $children=[]; foreach ($node['links']??[] as $child) if (($child['type']??null)==='page' && in_array((int)($child['data']['id']??0),$ids,true)) $children[]=(int)$child['data']['id'];
+            if ($children===array_slice($ids,1) && count($hits)===count($ids)) return $nav;
+        }
+        throw new \RuntimeException('Existing exhibition links conflict with proposed hierarchy. Review navigation manually; nothing changed.');
+    }
+    private function batchPlan($host,$path,$source,$siteId)
+    {
+        $doc=$this->document($host,$path); $paths=[$path=>true];
+        foreach ($doc->getElementsByTagName('a') as $a) {
+            $p=$this->path($a->getAttribute('href'),$host);
+            if ($p && str_starts_with($p,$path.'/') && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host) && trim($a->textContent)!=='') $paths[rtrim($p,'/')]=true;
+        }
+        if (count($paths)<2 || count($paths)>12) throw new \RuntimeException('Batch requires 1–11 discovered child pages.');
+        $rows=[]; $blocked=false; $slugs=[];
+        foreach (array_keys($paths) as $p) {
+            $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null];
+            try {
+                $preview=$this->preview($host,$p===$path?$this->validExhibit($p):$this->validPage($p),$source); $row['title']=$preview['title'];
+                if ($p===$path) {
+                    $xp=new \DOMXPath($doc); $root=$xp->query('//*[@id="content"]')->item(0);
+                    if (!$root || !$preview['title']) throw new \RuntimeException('Landing content not found.');
+                    $html='';
+                    foreach ($xp->query('.//p',$root) as $n) {
+                        if ($xp->query('ancestor::nav',$n)->length) continue;
+                        $html.=$this->safeText($n);
+                    }
+                    if (!trim(strip_tags($html))) throw new \RuntimeException('Landing narrative not found.');
+                    $grid=['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
+                    $plan=['layout_data'=>$grid,'blocks'=>[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12),$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$html]],12)],'warnings'=>['Landing preview extracts paragraphs only; check credits and other content.']];
+                } else $plan=$this->plan($preview);
+                $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
+                if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
+                $slugs[$plan['slug']]=true; $row['plan']=$plan;
+            } catch (\Throwable $e) { $row['error']=$e->getMessage(); $blocked=true; }
+            $rows[]=$row;
+        }
+        return ['rows'=>$rows,'blocked'=>$blocked,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows],JSON_THROW_ON_ERROR))];
+    }
+    private function preview($host,$path,$source)
+    {
+        $doc = $this->document($host,$path);
+        $xp = new \DOMXPath($doc);
+        $root = null; $selector = '';
+        foreach (['//*[@id="exhibit-blocks"]','//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-blocks ")]','//*[@id="exhibit-page"]','//*[@id="exhibit"]','//*[@id="content"]','//main'] as $query) {
+            $root = $xp->query($query)->item(0);
+            if ($root) { $selector=$query; break; }
+        }
+        if (!$root) throw new \RuntimeException('No recognizable content container found; inspect source HTML.');
+        $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
+        $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
+        $result = ['title'=>$title,'url'=>$source.$path,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50];
+        $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
+        foreach (array_slice($nodes,0,50) as $node) {
+            $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[]];
+            $b['truncated']=strlen($doc->saveHTML($node))>100000;
+            $b['html']=substr($doc->saveHTML($node),0,100000);
+            $b['text']=trim($node->textContent);
+            foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
+                $b['settings'][]=$layout->getAttribute('class');
+            }
+            foreach ($xp->query('.//a[@href][.//img]',$node) as $anchor) {
+                $id=$this->itemId($anchor->getAttribute('href'),$host);
+                $container=$anchor->parentNode;
+                $caption=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$container);
+                $images=$xp->query('.//img',$anchor);
+                foreach ($images as $img) {
+                    $b['attachments'][]=['id'=>$id,'caption'=>$caption->length===0 ? '' : ($caption->length===1 && $images->length===1 && $xp->query('.//a[.//img]',$container)->length===1 ? trim($caption->item(0)->textContent) : null),'alt'=>$img->hasAttribute('alt')?$img->getAttribute('alt'):null,'class'=>$img->getAttribute('class'),'path'=>parse_url($img->getAttribute('src'),PHP_URL_PATH) ?: ''];
+                }
+            }
+            foreach ($xp->query('.//img',$node) as $img) {
+                $b['images'][]=['src'=>$img->getAttribute('src'),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
+            }
+            foreach ($xp->query('.//a[@href]',$node) as $a) {
+                $href=$a->getAttribute('href');
+                $b['links'][]=['href'=>$href,'label'=>trim($a->textContent)];
+                if ($id=$this->itemId($href,$host)) $b['items'][$id]=[];
+            }
+            foreach ($b['items'] as $id=>&$matches) {
+                try { $matches=$this->db->fetchAllAssociative('SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',[$source.'/api',$source.'/api/','item',$id]); }
+                catch (\Throwable $e) { $matches=null; }
+            }
+            unset($matches);
+            $result['blocks'][]=$b;
+        }
+        return $result;
+    }
+    private function validExhibit($path)
+    {
+        if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_-]+$~D',$path)) throw new \RuntimeException('Select an exhibition root.');
+        return $path;
+    }
+    private function validPage($path)
+    {
+        if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)+/?$~D',$path) || $this->itemId($path,'')) throw new \RuntimeException('Select an individual exhibition page.');
+        return $path;
+    }
+    private function plan($preview)
+    {
+        $path = $this->validPage(parse_url($preview['url'],PHP_URL_PATH));
+        if ($preview['truncated'] || $preview['selector'] !== '//*[@id="exhibit-blocks"]' || !$preview['title']) throw new \RuntimeException('Unsupported or incomplete content container.');
+        $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
+        $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[];
+        foreach ($preview['blocks'] as $b) {
+            if ($b['truncated'] || !preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) throw new \RuntimeException('Unsupported layout or truncated block.');
+            if (count($b['images']) !== count($b['attachments']) || (!$b['attachments'] && $layout[1]!=='layout-text')) throw new \RuntimeException('Unresolved image attachment.');
+            $attachments=[];
+            foreach ($b['attachments'] as $a) {
+                $matches=$b['items'][$a['id']] ?? [];
+                if (count($matches)!==1) throw new \RuntimeException('Missing or ambiguous mapping for original item '.($a['id'] ?? 'unknown').'.');
+                if ($a['caption']===null) throw new \RuntimeException('Ambiguous caption for original item '.$a['id'].'.');
+                $item=$this->api->read('items',(int)$matches[0]['item_id'])->getContent();
+                $media=$item->media();
+                if (count($media)!==1) throw new \RuntimeException('Item '.$item->id().' does not have exactly one media file.');
+                $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media[0]->id()],'o:caption'=>htmlspecialchars($a['caption'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')];
+                if (!$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
+            }
+            $mediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>$layout[1]==='layout-gallery'?'thumbnail':'','thumbnail_type'=>$layout[1]==='layout-gallery'?'square':'large','show_title_option'=>'no_title'],'o:attachment'=>$attachments];
+            $doc=new \DOMDocument(); $doc->loadHTML('<?xml encoding="UTF-8">'.$b['html'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $xp=new \DOMXPath($doc);
+            foreach (iterator_to_array($xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]')) as $n) $n->parentNode->removeChild($n);
+            $body=$doc->getElementsByTagName('body')->item(0);
+            $html='';
+            // Rebuild only safe text formatting; no remote attributes or executable HTML.
+            foreach ($body->childNodes as $n) $html.=$this->safeText($n);
+            $hasText=trim(strip_tags($html))!=='';
+            $textBlock=['o:layout'=>'html','o:data'=>['html'=>$html]];
+            $settings=implode(' ',$b['settings']);
+            if ($layout[1]==='layout-file-text' && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
+                $pair=$side[1]==='right' ? [$this->gridBlock($textBlock,7,'1'),$this->gridBlock($mediaBlock,5)] : [$this->gridBlock($mediaBlock,5,'1'),$this->gridBlock($textBlock,7)];
+                array_push($blocks,...$pair);
+            } elseif ($layout[1]==='layout-gallery') {
+                // Keep each source gallery on its own full-width grid row.
+                $mediaBlock['o:data']['layout']='horizontal';
+                if (count($attachments)===1) {
+                    $mediaBlock['o:data']['layout']='';
+                    $blocks[]=$this->gridBlock($mediaBlock,3,'1');
+                } else $blocks[]=$this->gridBlock($mediaBlock,12,'1');
+                if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
+            } else {
+                if ($attachments) $blocks[]=$this->gridBlock($mediaBlock,12,'1');
+                if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
+            }
+        }
+        $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
+        $slug=substr($slug,0,100);
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['title'],$grid,$blocks],JSON_THROW_ON_ERROR))];
+    }
+    private function gridBlock(array $block, int $span, string $position='auto'): array
+    {
+        $block['o:layout_data']=['grid_column_position'=>$position,'grid_column_span'=>(string)$span];
+        return $block;
+    }
+    private function safeText($n)
+    {
+        if ($n instanceof \DOMText) return htmlspecialchars($n->nodeValue,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+        if (!$n instanceof \DOMElement) return '';
+        $tag=strtolower($n->tagName);
+        if (in_array($tag,['script','style','iframe','object','embed','img','svg','form','nav'],true)) return '';
+        $inner=''; foreach ($n->childNodes as $child) $inner.=$this->safeText($child);
+        if ($tag==='a') {
+            $href=$n->getAttribute('href');
+            if (preg_match('~^https?://~i',$href) && filter_var($href,FILTER_VALIDATE_URL)) return '<a href="'.htmlspecialchars($href,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'">'.$inner.'</a>';
+            return $inner;
+        }
+        if ($tag==='br') return '<br>';
+        return in_array($tag,['p','strong','b','em','i','u','ul','ol','li','blockquote','h2','h3','h4','h5','h6','sup','sub'],true)?'<'.$tag.'>'.$inner.'</'.$tag.'>':$inner;
+    }
+    private function itemId($href,$host)
+    {
+        $parts=parse_url($href);
+        if ($parts===false || isset($parts['user']) || isset($parts['port'])) return null;
+        if (isset($parts['host']) && (strtolower($parts['host'])!==$host || (isset($parts['scheme']) && strtolower($parts['scheme'])!=='https'))) return null;
+        if (isset($parts['scheme']) && !isset($parts['host'])) return null;
+        if (preg_match('~^/(?:items/show|exhibits/show/[^/]+/item)/([1-9][0-9]{0,9})/?$~D',$parts['path'] ?? '',$m)) return (int)$m[1];
+        return null;
+    }
+    private function path($href,$host)
+    {
+        if (str_starts_with($href,'/exhibits')) return $href;
+        if (str_starts_with($href,'https://'.$host.'/exhibits')) return substr($href,strlen('https://'.$host));
+        return null;
+    }
+    private function document($host,$path)
+    {
+        $ip=gethostbyname($host);
+        if (!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4|FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)) throw new \RuntimeException('Source did not resolve to a public IPv4 address.');
+        $ch=curl_init('https://'.$host.$path); $body='';
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.7.2',CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body) { if(strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
+        $ok=curl_exec($ch); $status=curl_getinfo($ch,CURLINFO_RESPONSE_CODE); $err=curl_error($ch); curl_close($ch);
+        if (!$ok || $status!==200) throw new \RuntimeException('Source request failed (HTTP '.$status.'). '.$err.' Redirects are not followed in this prototype.');
+        $doc=new \DOMDocument(); $doc->loadHTML($body,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING); return $doc;
+    }
+}

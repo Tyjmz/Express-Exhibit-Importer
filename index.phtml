@@ -1,0 +1,81 @@
+<?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
+<?= $this->pageTitle('Express Exhibit Importer') ?>
+<p>Version 0.0.8 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<form method="get" action="<?= $e($action) ?>">
+<label for="eei-source">Omeka.net source website</label>
+<input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
+<label for="eei-remote">Original item ID (for mapping test)</label>
+<input id="eei-remote" name="remote_id" type="number" min="1" value="<?= $e($remote) ?>">
+<button name="mode" value="discover">Discover exhibitions</button>
+<button name="mode" value="match">Check item mapping</button>
+</form>
+<?php if ($error): ?><p role="alert"><?= $e($error) ?></p><?php endif; ?>
+<?php if ($mode==='match' && !$error): ?>
+<h2>Mapping results</h2>
+<p><?= count($matches)===1?'One existing item matched.':(count($matches)>1?'Ambiguous match; manual review required.':'No existing item matched.') ?></p>
+<ul><?php foreach ($matches as $match): ?><li>Original <?= $e($remote) ?> → <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$match['item_id'],'action'=>'show'])) ?>">Local item <?= $e($match['item_id']) ?></a></li><?php endforeach; ?></ul>
+<?php endif; ?>
+<?php if (in_array($mode,['discover','pages'],true) && !$error): ?>
+<h2><?= $mode==='discover'?'Exhibitions':'Candidate pages' ?> (<?= count($exhibits) ?>)</h2>
+<ul><?php foreach ($exhibits as $ex): ?><li><a href="<?= $e($ex['url']) ?>"><?= $e($ex['title']) ?></a><?php if($mode==='discover'): ?> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'pages','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Discover pages</a> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview exhibition import</a> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'navigation','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview navigation</a><?php endif; ?> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'preview','page'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview content</a></li><?php endforeach; ?></ul>
+<?php endif; ?>
+<?php foreach ($notes as $note): ?><p><?= $e($note) ?></p><?php endforeach; ?>
+
+<?php if ($preview && !$error): ?>
+<h2><?= $e($preview['title']) ?></h2>
+<p><a href="<?= $e($preview['url']) ?>">View original page</a></p>
+<p>Detected container: <code><?= $e($preview['selector']) ?></code>. Candidate blocks: <?= count($preview['blocks']) ?>. Broad containers may include navigation; extraction is not yet verified. Up to 50 blocks are shown.</p>
+<?php foreach ($preview['blocks'] as $i=>$b): ?>
+<section style="margin:1em 0;padding:1em;border:1px solid #ccc;overflow-wrap:anywhere">
+<h3>Block <?= $i+1 ?></h3>
+<p>Layout classes: <?= $e($b['layout'] ?: '(none)') ?></p>
+<p>Layout settings: <?= $e(implode('; ', $b['settings']) ?: '(none detected)') ?></p>
+<h4>Image attachments (<?= count($b['attachments']) ?>)</h4>
+<?php foreach ($b['attachments'] as $attachment): ?>
+<p>Original item: <?= $e($attachment['id'] ?? 'Not detected') ?> — Caption: <?= $e($attachment['caption'] === null ? '(not uniquely associated)' : ($attachment['caption'] === '' ? '(no caption)' : $attachment['caption'])) ?> — Image class: <?= $e($attachment['class'] ?: '(none)') ?> — Alt: <?= $e($attachment['alt'] === null ? '(missing)' : ($attachment['alt'] === '' ? '(empty)' : $attachment['alt'])) ?><br>Source image path: <?= $e($attachment['path']) ?></p>
+<?php endforeach; ?>
+<p>Item matches identify parent items only; exact media selection is not yet verified.</p>
+<h4>Text preview</h4><p style="white-space:pre-wrap"><?= $e($b['text']) ?></p>
+<h4>Images (<?= count($b['images']) ?>)</h4>
+<ul><?php foreach ($b['images'] as $img): ?><li><?= $e($img['src']) ?> — Alt: <?= $e($img['hasAlt'] ? ($img['alt'] ?: '(empty)') : '(missing)') ?></li><?php endforeach; ?></ul>
+<h4>Item link matches</h4>
+<?php if (!$b['items']): ?><p>No explicit item links detected.</p><?php endif; ?>
+<ul><?php foreach ($b['items'] as $id=>$matches): ?><li>Original <?= $e($id) ?> — <?= $matches===null?'Lookup unavailable':(count($matches)===1?'Matched':(count($matches)>1?'Ambiguous':'Missing')) ?><?php foreach ($matches ?? [] as $match): ?> — <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$match['item_id'],'action'=>'show'])) ?>">Local item <?= $e($match['item_id']) ?></a><?php endforeach; ?></li><?php endforeach; ?></ul>
+<details><summary>Links (<?= count($b['links']) ?>)</summary><ul><?php foreach ($b['links'] as $link): ?><li><?= $e($link['label']) ?> — <?= $e($link['href']) ?></li><?php endforeach; ?></ul></details>
+<details><summary>Extracted HTML (escaped, up to 100 KB)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere"><?= $e($b['html']) ?></pre></details>
+</section>
+<?php endforeach; ?>
+<?php endif; ?>
+
+<?php if ($created): ?><h2>Page created</h2><p>Local page ID: <?= $e($created->id()) ?>. Open the destination site Pages list to edit or view it. Navigation has not been changed.</p><?php endif; ?>
+<?php if ($mode==='preview' && $plan && !$error): ?>
+<h2>Create a test page</h2>
+<p>Proposed slug: <?= $e($plan['slug']) ?>. Native grid blocks: <?= count($plan['blocks']) ?>. Native 12-column grid approximates source positioning; exact wrapping and sizes are not guaranteed.</p>
+<?php foreach ($plan['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?>
+<?php if ($sites): ?>
+<form method="post" action="<?= $e($action.'?'.http_build_query(['mode'=>'create','source'=>$source,'page'=>parse_url($preview['url'],PHP_URL_PATH)])) ?>">
+<input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($plan['fingerprint']) ?>">
+<label for="eei-site">Private destination site</label><select id="eei-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>"><?= $e($site->title()) ?></option><?php endforeach; ?></select>
+<label><input type="checkbox" name="confirm" value="yes" required> Create one new page; I have reviewed the source and matches.</label><button type="submit">Create test page</button>
+</form><?php else: ?><p>No private destination sites found.</p><?php endif; ?>
+<?php endif; ?>
+
+<?php if ($mode==='batch' && !$error): ?>
+<h2>Exhibition preflight</h2>
+<form method="get" action="<?= $e($action) ?>">
+<?php foreach (['source'=>$source,'mode'=>'batch','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
+<label for="batch-site">Private destination site</label><select id="batch-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>" <?= $siteId===$site->id()?'selected':'' ?>><?= $e($site->title()) ?></option><?php endforeach; ?></select><button>Run preflight</button></form>
+<?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the landing page; verify completeness. Existing single-page test imports may have different slugs.</p>
+<?php foreach ($batch['rows'] as $row): ?><section><h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a><?php if ($row['error']): ?><p>Blocked: <?= $e($row['error']) ?></p><?php else: ?><p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p><?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?><?php foreach ($row['plan']['blocks'] as $b): ?><?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['o:data']['html']) ?></pre><?php endif; ?><?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['o:caption']) ?></p><?php endforeach; ?><?php endforeach; ?><?php endif; ?></section><?php endforeach; ?>
+<?php if (!$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><button>Create exhibition pages</button></form><?php else: ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
+<?php if ($mode==='batch-create'): ?><h2>Batch creation results</h2><p><?= count($batchCreated) ?> pages created. Navigation unchanged. If an error occurred, inspect these pages before retrying.</p><ul><?php foreach ($batchCreated as $r): ?><li><?= $e($r['title']) ?> — page ID <?= $e($r['id']) ?></li><?php endforeach; ?></ul><?php endif; ?>
+
+<?php if ($mode==='navigation' && !$error): ?>
+<h2>Exhibition navigation preview</h2>
+<form method="get" action="<?= $e($action) ?>">
+<?php foreach (['source'=>$source,'mode'=>'navigation','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
+<label for="nav-site">Private destination site</label><select id="nav-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>" <?= $siteId===$site->id()?'selected':'' ?>><?= $e($site->title()) ?></option><?php endforeach; ?></select><button>Preview navigation</button></form>
+<?php if ($navPlan): ?><p><?= $navPlan['changed']?'Ready to append exhibition navigation. Existing links are preserved.':'Navigation already exists; no changes necessary.' ?></p>
+<ul><li><?= $e($navPlan['rows'][0]['title']) ?><ul><?php foreach (array_slice($navPlan['rows'],1) as $r): ?><li><?= $e($r['title']) ?> (page <?= $e($r['id']) ?>)</li><?php endforeach; ?></ul></li></ul>
+<?php if ($navPlan['changed']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'navigation-save','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($navPlan['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed the proposed navigation.</label><button>Apply exhibition navigation</button></form><?php endif; ?><?php endif; ?><?php endif; ?>
+<?php if ($navSaved && !$error): ?><h2>Navigation results</h2><p><?= $navPlan['changed']?'Navigation update submitted successfully. Verify in the site navigation editor.':'No changes necessary.' ?></p><?php endif; ?>
