@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.9.2 (experimental)
+
+- Added exact multi-media resolution using the public Classic Files API: exhibition derivatives are matched against file URL metadata with signed query strings ignored, then the original filename/URL is compared with local media source URLs. Remote file parent ownership and local item/media ownership are verified.
+- Added bounded, per-operation file metadata caching and pagination through the existing DNS-pinned, SSRF-protected transport. API requests are restricted to the validated source host and `/api/files`; returned media URLs are never fetched. API credentials are not used.
+- Preserved single-media fallback when metadata is unavailable or does not match, while blocking contradictory, missing, and ambiguous resolutions. Preflight reports the selected media/method or unresolved candidates with local administrative links; attachment order, captions, narrative text, and layout data remain unchanged.
+- Added automated synthetic coverage for media matching, pagination, failures, ownership, single-file fallback, captions, ordering, layouts, and redirect/navigation regressions. Automated checks are distinct from the pending Omeka Test Center runtime verification.
+
 ## 0.0.9.1 (experimental)
 
 - Added bounded, manually validated same-host HTTPS redirects with public IPv4 checks on every hop, loop detection, and path restrictions. Source credentials and cookies are not forwarded.
