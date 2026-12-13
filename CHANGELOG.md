@@ -2,9 +2,11 @@
 
 ## 0.0.8 (experimental)
 
-- Added preview and confirmed application of nested navigation for existing batch-imported pages on private sites, with conflict checks. Runtime verification of automatic navigation and homepage behavior remains outstanding.
+- Added preview and confirmed application of nested navigation for existing batch-imported pages on private sites, with conflict checks. Homepage behavior remains unverified.
 - Organized the module metadata, configuration, controller, and view into their Omeka S module directories.
-- The initial public development commit records a successful batch migration of five pages using eleven existing media attachments. This is a reported test of that particular exhibition, not independent verification of other imports or navigation.
+- Runtime testing on Omeka S 4.1.1 in a Windows XAMPP development environment migrated the Books: Rare and Local exhibition from Researching the Redwoods to a private destination test site. The test created five native pages, resolved eleven existing media attachments, and prepared eighteen native content blocks. It preserved narratives, captions, and curator attribution, and reconstructed native grid layouts and multi-image galleries.
+- Runtime testing verified duplicate page prevention, recognition of an existing exhibition navigation hierarchy, reconstruction of nested exhibition navigation, preservation of the existing Browse navigation link, and frontend navigation rendering and functionality. These results apply to the tested exhibition and do not establish compatibility with other imports.
+- Known limitations: discovery identified 17 of the 19 exhibitions reported by the source website; image orientation issues were observed in the local thumbnail-generation environment; alternative text requires human review; and automatic rollback is not yet implemented. Broader compatibility, security, and accessibility testing remain necessary.
 
 ## Earlier development milestones
 

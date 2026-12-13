@@ -13,8 +13,20 @@ Place the module in `modules/ExpressExhibitImporter` within an Omeka S installat
 - Discovers exhibitions and candidate page links from public Omeka.net HTML. Discovery is heuristic and may be incomplete; only HTTPS Omeka.net roots are accepted and redirects are not followed.
 - Previews extracted text, images, captions, links, layouts, and original-to-local item matches. Creation supports selected layouts and requires unambiguous item mappings and exactly one media file per matched item. Review accessibility warnings and extracted content.
 - Creates individual pages or batches on private sites after confirmation. Batch preflight checks supported pages and duplicate slugs; a batch is limited to 12 pages and is not atomic. Landing-page extraction is paragraph-only. Inspect partial results before retrying; rollback is not available.
-- Previews and can apply experimental nested navigation for existing batch-imported pages on private sites after explicit confirmation. Automatic navigation and homepage behavior have **not** been verified by runtime testing. Check the site navigation editor and homepage manually.
+- Previews and can apply experimental nested navigation for existing batch-imported pages on private sites after explicit confirmation. Nested navigation and frontend rendering were verified in the runtime test described below; homepage behavior has not been verified. Check the site navigation editor and homepage manually.
 
-The initial development commit reports a successful five-page batch migration using eleven existing media attachments. This is a reported development milestone, not a guarantee of compatibility with other exhibitions. Expanded layout support, import history, rollback, navigation verification, and security testing remain development priorities.
+## Runtime testing
+
+Version 0.0.8 was successfully tested with Omeka S 4.1.1 in a Windows XAMPP development environment, using the Researching the Redwoods exhibition source and a private destination test site. The Books: Rare and Local exhibition migration created five native Omeka S pages, resolved eleven existing media attachments, and prepared eighteen native content blocks. It preserved exhibition narratives, captions, and curator attribution, and reconstructed native grid layouts and multi-image galleries.
+
+The test also verified duplicate page prevention, recognition of an existing exhibition navigation hierarchy, reconstruction of nested exhibition navigation, preservation of the existing Browse navigation link, and frontend navigation rendering and functionality. These are runtime results for this test case, not a guarantee of compatibility with other exhibitions.
+
+## Known limitations
+
+- Discovery identified 17 of the 19 exhibitions reported by the source website.
+- Image orientation issues were observed in the local thumbnail-generation environment.
+- Alternative text requires human review.
+- Automatic rollback is not yet implemented.
+- Broader compatibility, security, and accessibility testing remain necessary.
 
 The interface retains development-specific defaults for a source site and original item ID. Replace them with values appropriate to your own import.
