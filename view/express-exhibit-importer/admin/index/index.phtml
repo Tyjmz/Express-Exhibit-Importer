@@ -55,6 +55,7 @@
 <?php if ($mode==='preview' && $plan && !$error): ?>
 <h2>Create a test page</h2>
 <p>Proposed slug: <?= $e($plan['slug']) ?>. Native grid blocks: <?= count($plan['blocks']) ?>. Native 12-column grid approximates source positioning; exact wrapping and sizes are not guaranteed.</p>
+<?php foreach ($plan['media_resolutions'] as $resolution): ?><p><?= $e(strtoupper($resolution['type'] ?? 'image')) ?> — original item <?= $e($resolution['remote_item_id']) ?> → local item <?= $e($resolution['local_item_id']) ?>; media <?= $e($resolution['media_id']) ?> — <?= $e($resolution['method']) ?></p><?php endforeach; ?>
 <?php foreach ($plan['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?>
 <?php if ($sites): ?>
 <form method="post" action="<?= $e($action.'?'.http_build_query(['mode'=>'create','source'=>$source,'page'=>parse_url($preview['url'],PHP_URL_PATH)])) ?>">
@@ -87,7 +88,7 @@
 <?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?>
 <?php endif; ?>
 <?php foreach ($row['media_resolutions']??[] as $resolution): ?>
-<p><?= $e(strtoupper($resolution['type'] ?? 'image')) ?> — original item <?= $e($resolution['remote_item_id']) ?> — <?= $e($resolution['method']) ?> — selected media <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$resolution['media_id'],'action'=>'show'])) ?>"><?= $e($resolution['media_id']) ?></a></p>
+<p><?= $e(strtoupper($resolution['type'] ?? 'image')) ?> — original item <?= $e($resolution['remote_item_id']) ?> → local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$resolution['local_item_id'],'action'=>'show'])) ?>"><?= $e($resolution['local_item_id']) ?></a>; selected media <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$resolution['media_id'],'action'=>'show'])) ?>"><?= $e($resolution['media_id']) ?></a> — <?= $e($resolution['method']) ?></p>
 <?php endforeach; ?>
 <?php if (!$row['error']): ?>
 <?php foreach ($row['plan']['blocks'] as $b): ?>
