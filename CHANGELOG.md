@@ -2,6 +2,8 @@
 
 ## 0.0.9.4 (experimental)
 
+- Preserve reference text when Omeka strips internal footnote anchors, replacing fragment links with clearly labeled original-page links after validating both the source targets and the configured purifier's output. Missing, unsafe, duplicate, colliding, or unpreservable references block import; empty destinations without adjacent reference text block the fallback. Safe page-specific IDs and local links remain in use when the existing purifier permits them.
+- Do not configure Omeka's cached, shared purifier or enable IDs globally. Source narrative remains separate from captions even when their content matches.
 - Detect external iframes in page extraction and preflight; validate TimelineJS against its exact HTTPS host, approved embed path, and allowlisted configuration parameters. Reject unsupported providers, paths, query keys, unsafe URLs, and temporary signing credentials without fetching embed URLs server-side.
 - Preserve validated TimelineJS configuration in a descriptive, accessible external link fallback. Since the current Omeka S page-block path has no secure provider-aware embed mechanism, no iframe is emitted and HTML Purifier remains unchanged. Require separate administrator approval for external embeds.
 - Surface unsupported embed loss, prevent title-only pages when unsupported removal leaves no substantive content, and add synthetic fixtures for valid, unsupported, standalone, and empty-page cases.

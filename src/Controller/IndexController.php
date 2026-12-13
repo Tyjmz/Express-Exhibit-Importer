@@ -602,7 +602,7 @@ class IndexController extends AbstractActionController
             $body=$doc->getElementsByTagName('body')->item(0);
             $sourceHtml=''; $sourceWarnings=[];
             foreach ($body->childNodes as $n) $sourceHtml.=$this->safeText($n,$context,$sourceWarnings);
-            $sourceHasText=trim(strip_tags($sourceHtml))!=='' || str_contains($sourceHtml,' id="eei-');
+            $sourceHasText=trim(strip_tags($sourceHtml))!=='';
             foreach (iterator_to_array($xp->query('//iframe')) as $iframe) {
                 $embed=self::describeEmbed($iframe);
                 $validEmbed=$validEmbed || $embed['valid'];
@@ -651,7 +651,7 @@ class IndexController extends AbstractActionController
         }
         $requiresEmbedReview=!empty($preview['embeds']);
         if ($requiresEmbedReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
-        $this->checkPreservedHtml($blocks,$warnings);
+        $this->checkPreservedHtml($blocks,$warnings,$context);
         $warnings=array_values(array_unique($warnings));
         $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
         $slug=substr($slug,0,100);
@@ -867,17 +867,32 @@ class IndexController extends AbstractActionController
     {
         $xp=new \DOMXPath($root->ownerDocument); $references=[]; $destinations=[];
         foreach ($xp->query('.//a[starts-with(@href,"#")]',$root) as $link) {
-            $id=rawurldecode(substr($link->getAttribute('href'),1));
-            if ($id!=='') $references[$id]=true;
+            $fragment=substr($link->getAttribute('href'),1);
+            if ($fragment==='') continue;
+            if (preg_match('~%(?![0-9a-fA-F]{2})~',$fragment)) throw new \RuntimeException('A fragment reference has an unsafe identifier.');
+            $id=rawurldecode($fragment);
+            if (!preg_match('~^[A-Za-z0-9_:.-]{1,128}$~D',$id)) throw new \RuntimeException('A fragment reference has an unsafe identifier.');
+            $references[$id]=true;
         }
         foreach ($xp->query('.//*[@id or (self::a and @name)]',$root) as $node) {
-            $id=$node->getAttribute('id') ?: $node->getAttribute('name');
-            if (isset($references[$id])) $destinations[$id]=($destinations[$id]??0)+1;
+            $ids=array_unique([$node->getAttribute('id'),$node->nodeName==='a'?$node->getAttribute('name'):'']);
+            $referenced=0;
+            foreach ($ids as $id) {
+                if ($id!=='' && isset($references[$id])) {
+                    $destinations[$id]=($destinations[$id]??0)+1;
+                    ++$referenced;
+                }
+            }
+            if ($referenced>1) throw new \RuntimeException('Multiple fragment identifiers share one source destination; review the source.');
         }
-        $ids=[]; $prefix='eei-'.substr(hash('sha256',$base),0,12).'-';
+        $ids=[]; $generated=[]; $prefix='eei-'.substr(hash('sha256',$base),0,24).'-';
         foreach ($references as $id=>$_) {
             if (($destinations[$id]??0)>1) throw new \RuntimeException('Ambiguous duplicate fragment destination in source content.');
-            if (($destinations[$id]??0)===1 && preg_match('~^[A-Za-z0-9_:.-]{1,128}$~D',$id)) $ids[$id]=$prefix.$id;
+            if (($destinations[$id]??0)!==1) throw new \RuntimeException('A footnote destination is missing from the source content.');
+            $normalized=$prefix.substr(hash('sha256',$id),0,32);
+            if (isset($generated[$normalized])) throw new \RuntimeException('Normalized fragment identifier collision.');
+            $generated[$normalized]=true;
+            $ids[$id]=$normalized;
         }
         return ['base'=>$base,'ids'=>$ids];
     }
@@ -891,7 +906,8 @@ class IndexController extends AbstractActionController
             return '';
         }
         $inner=''; foreach ($n->childNodes as $child) $inner.=$this->safeText($child,$context,$warnings);
-        $id=$n->getAttribute('id') ?: ($tag==='a' ? $n->getAttribute('name') : '');
+        $id=$n->getAttribute('id');
+        if (!isset($context['ids'][$id]) && $tag==='a') $id=$n->getAttribute('name');
         $idAttr=isset($context['ids'][$id]) ? ' id="'.htmlspecialchars($context['ids'][$id],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"' : '';
         foreach ($n->attributes as $attr) {
             $name=strtolower($attr->name);
@@ -938,39 +954,93 @@ class IndexController extends AbstractActionController
         if (isset($parts['fragment'])) $url.='#'.$parts['fragment'];
         return filter_var($url,FILTER_VALIDATE_URL) ? $url : null;
     }
-    private function checkPreservedHtml(array $blocks,array &$warnings): void
+    private function checkPreservedHtml(array &$blocks,array &$warnings,array $context): void
     {
         $html=[];
-        foreach ($blocks as $block) {
-            if ($block['o:layout']==='html') $html[]=$block['o:data']['html'];
-            foreach ($block['o:attachment']??[] as $attachment) $html[]=$attachment['o:caption'];
+        foreach ($blocks as &$block) {
+            if ($block['o:layout']==='html') $html[]=&$block['o:data']['html'];
+            if (isset($block['o:attachment'])) foreach ($block['o:attachment'] as &$attachment) $html[]=&$attachment['o:caption'];
+            unset($attachment);
         }
-        $references=[]; $destinations=[];
-        foreach ($html as $part) {
+        unset($block);
+        $references=[]; $destinations=[]; $destinationHasContent=[]; $fallback=false;
+        foreach ($html as $index=>$part) {
             $doc=new \DOMDocument();
             $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$part.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
             $xp=new \DOMXPath($doc);
             foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $a) $references[substr($a->getAttribute('href'),1)]=true;
-            foreach ($xp->query('//*[@id]') as $node) $destinations[$node->getAttribute('id')]=true;
+            foreach ($xp->query('//*[@id]') as $node) {
+                $id=$node->getAttribute('id');
+                if (isset($destinations[$id])) throw new \RuntimeException('Duplicate normalized fragment destination in preserved content.');
+                $destinations[$id]=$index;
+                $content=trim($node->textContent);
+                if ($content==='') {
+                    for ($sibling=$node->nextSibling; $sibling; $sibling=$sibling->nextSibling) {
+                        if (trim($sibling->textContent)!=='') { $content=trim($sibling->textContent); break; }
+                    }
+                }
+                $destinationHasContent[$id]=$content!=='';
+            }
             if ($this->purifier) {
                 $purified=$this->purifier->purify($part);
                 $after=new \DOMDocument();
                 $after->loadHTML('<?xml encoding="UTF-8"><div>'.$purified.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
                 $afterXp=new \DOMXPath($after);
+                if ($xp->query('//*[@id] | //a[starts-with(@href,"#eei-")]')->length) {
+                    $beforeText=trim(preg_replace('~\s+~u',' ',$doc->getElementsByTagName('div')->item(0)->textContent));
+                    $afterText=trim(preg_replace('~\s+~u',' ',$after->getElementsByTagName('div')->item(0)->textContent));
+                    if ($beforeText!==$afterText) throw new \RuntimeException('Omeka HTML purification removes reference content; import blocked.');
+                }
                 foreach ($xp->query('//*[@id]') as $node) {
                     $id=$node->getAttribute('id'); $found=false;
                     foreach ($afterXp->query('//*[@id]') as $retained) if ($retained->getAttribute('id')===$id) $found=true;
-                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote destinations; configure it to preserve safe IDs before importing.');
+                    if (!$found) $fallback=true;
                 }
                 foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $node) {
                     $href=$node->getAttribute('href'); $found=false;
                     foreach ($afterXp->query('//a[@href]') as $retained) if ($retained->getAttribute('href')===$href) $found=true;
-                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote links; review its configuration before importing.');
+                    if (!$found) $fallback=true;
                 }
                 if ($doc->saveHTML($doc->getElementsByTagName('div')->item(0))!==$after->saveHTML($after->getElementsByTagName('div')->item(0))) $warnings[]='Omeka HTML purification may alter formatting; review the destination page.';
             }
         }
         foreach ($references as $id=>$_) if (!isset($destinations[$id])) throw new \RuntimeException('A footnote destination is outside the preserved content; review the source.');
+        if (!$fallback) return;
+        $originalIds=array_flip($context['ids']??[]);
+        foreach ($references as $id=>$_) {
+            if (!isset($originalIds[$id])) throw new \RuntimeException('A normalized fragment identifier has no source destination.');
+            if (!$destinationHasContent[$id]) throw new \RuntimeException('Footnote reference content cannot be preserved safely when its destination is empty.');
+        }
+        foreach ($html as &$part) {
+            $doc=new \DOMDocument();
+            $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$part.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $xp=new \DOMXPath($doc);
+            foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $a) {
+                $id=substr($a->getAttribute('href'),1);
+                if (!isset($originalIds[$id])) throw new \RuntimeException('A normalized fragment identifier has no source destination.');
+                $a->setAttribute('href',$context['base'].'#'.rawurlencode($originalIds[$id]));
+                $a->appendChild($doc->createTextNode(' (reference on original page)'));
+            }
+            foreach ($xp->query('//*[@id]') as $node) $node->removeAttribute('id');
+            $root=$doc->getElementsByTagName('div')->item(0);
+            $part='';
+            foreach ($root->childNodes as $child) $part.=$doc->saveHTML($child);
+            $before=trim(preg_replace('~\s+~u',' ',html_entity_decode(strip_tags($part),ENT_QUOTES|ENT_HTML5,'UTF-8')));
+            $purified=$this->purifier->purify($part);
+            $purified=$this->purifier->purify($purified);
+            $after=trim(preg_replace('~\s+~u',' ',html_entity_decode(strip_tags($purified),ENT_QUOTES|ENT_HTML5,'UTF-8')));
+            if ($before!==$after) throw new \RuntimeException('Omeka HTML purification removes reference content; import blocked.');
+            $afterDoc=new \DOMDocument();
+            $afterDoc->loadHTML('<?xml encoding="UTF-8"><div>'.$purified.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $afterXp=new \DOMXPath($afterDoc);
+            foreach ($xp->query('//a[contains(@href,"#")]') as $link) {
+                $href=$link->getAttribute('href'); $found=false;
+                foreach ($afterXp->query('//a[@href]') as $retained) if ($retained->getAttribute('href')===$href) $found=true;
+                if (!$found) throw new \RuntimeException('Omeka HTML purification removes reference fallback links; import blocked.');
+            }
+        }
+        unset($part);
+        $warnings[]='Omeka HTML purification removes internal footnote anchors. Reference text is retained; links point to the original page instead. Review references and accessibility.';
     }
     private function itemId($href,$host)
     {
