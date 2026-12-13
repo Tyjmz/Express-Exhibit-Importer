@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.9 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9.1 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
@@ -24,6 +24,7 @@
 <?php if ($preview && !$error): ?>
 <h2><?= $e($preview['title']) ?></h2>
 <p><a href="<?= $e($preview['url']) ?>">View original page</a></p>
+<?php if ($preview['resolved_url']!==$preview['url']): ?><p>Resolved page: <a href="<?= $e($preview['resolved_url']) ?>"><?= $e($preview['resolved_url']) ?></a></p><?php endif; ?>
 <p>Detected container: <code><?= $e($preview['selector']) ?></code>. Candidate blocks: <?= count($preview['blocks']) ?>. Broad containers may include navigation; extraction is not yet verified. Up to 50 blocks are shown.</p>
 <?php foreach ($preview['blocks'] as $i=>$b): ?>
 <section style="margin:1em 0;padding:1em;border:1px solid #ccc;overflow-wrap:anywhere">
@@ -65,7 +66,7 @@
 <form method="get" action="<?= $e($action) ?>">
 <?php foreach (['source'=>$source,'mode'=>'batch','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
 <label for="batch-site">Private destination site</label><select id="batch-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>" <?= $siteId===$site->id()?'selected':'' ?>><?= $e($site->title()) ?></option><?php endforeach; ?></select><button>Run preflight</button></form>
-<?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the landing page; verify completeness. Existing single-page test imports may have different slugs.</p>
+<?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the resolved exhibition page; verify completeness. Existing single-page test imports may have different slugs.</p>
 <?php foreach ($batch['rows'] as $row): ?><section><h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a><?php if ($row['error']): ?><p>Blocked: <?= $e($row['error']) ?></p><?php else: ?><p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p><?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?><?php foreach ($row['plan']['blocks'] as $b): ?><?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['o:data']['html']) ?></pre><?php endif; ?><?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['o:caption']) ?></p><?php endforeach; ?><?php endforeach; ?><?php endif; ?></section><?php endforeach; ?>
 <?php if (!$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><button>Create exhibition pages</button></form><?php else: ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
 <?php if ($mode==='batch-create'): ?><h2>Batch creation results</h2><p><?= count($batchCreated) ?> pages created. Navigation unchanged. If an error occurred, inspect these pages before retrying.</p><ul><?php foreach ($batchCreated as $r): ?><li><?= $e($r['title']) ?> — page ID <?= $e($r['id']) ?></li><?php endforeach; ?></ul><?php endif; ?>

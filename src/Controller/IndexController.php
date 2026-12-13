@@ -98,13 +98,8 @@ class IndexController extends AbstractActionController
             } elseif ($mode === 'pages') {
                 $path = (string)$this->params()->fromQuery('exhibit','');
                 if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_%.-]+$~D',$path)) throw new \RuntimeException('Invalid exhibit path.');
-                $doc=$this->document($host,$path); $pages=[];
-                foreach ($doc->getElementsByTagName('a') as $a) {
-                    $p=$this->path($a->getAttribute('href'),$host);
-                    if ($p && strpos($p,$path.'/')===0 && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host)) {
-                        $label=trim($a->textContent); if ($label!=='' && !isset($pages[$p])) $pages[$p]=$label;
-                    }
-                }
+                $doc=$this->document($host,$path,$resolvedPath);
+                $pages=$this->exhibitionPages($doc,$host,$path,$resolvedPath,false);
                 foreach ($pages as $p=>$label) $exhibits[]=['title'=>$label,'url'=>$source.$p];
                 $notes[]='Page links are candidates in document order; hierarchy and completeness are not yet verified.';
             }
@@ -120,7 +115,8 @@ class IndexController extends AbstractActionController
             if (isset($seen[$path])) continue;
             $seen[$path]=true;
             try {
-                $doc=$fetchDocument ? $fetchDocument($host,$path) : $this->document($host,$path);
+                $resolvedPath=$path;
+                $doc=$fetchDocument ? $fetchDocument($host,$path) : $this->document($host,$path,$resolvedPath);
             } catch (\Throwable $e) {
                 $networkError=true;
                 $notes[]='Directory request failed for '.$path.': '.$e->getMessage();
@@ -128,11 +124,11 @@ class IndexController extends AbstractActionController
                 continue;
             }
             if ($reportedCount===null) $reportedCount=self::extractSourceReportedCount($doc);
-            foreach (self::extractExhibitionLinks($doc,$host,$path) as $exhibit) {
+            foreach (self::extractExhibitionLinks($doc,$host,$resolvedPath) as $exhibit) {
                 if (count($found)>=100) break;
                 $found[$exhibit['path']]=$exhibit['title'];
             }
-            foreach (self::extractDirectoryPageLinks($doc,$host,$path) as $page) {
+            foreach (self::extractDirectoryPageLinks($doc,$host,$resolvedPath) as $page) {
                 if (!isset($seen[$page]) && !in_array($page,$queue,true)) $queue[]=$page;
             }
         }
@@ -159,7 +155,8 @@ class IndexController extends AbstractActionController
         $path=$parts['path']??'';
         if ($path==='') return null;
         if ($path[0] !== '/') {
-            $baseDir=rtrim(str_replace('\\','/',dirname($basePath)),'/');
+            $basePath=parse_url($basePath,PHP_URL_PATH) ?: '/';
+            $baseDir=rtrim(str_replace('\\','/',substr($basePath,-1)==='/' ? $basePath : dirname($basePath)),'/');
             $path=($baseDir==='/'?'':''.$baseDir.'/').$path;
         }
         $path=preg_replace('~/+~','/',$path);
@@ -232,12 +229,9 @@ class IndexController extends AbstractActionController
     }
     private function navigationPlan($host,$path,$source,$siteId)
     {
-        $doc=$this->document($host,$path); $paths=[$path=>true];
-        foreach ($doc->getElementsByTagName('a') as $a) {
-            $p=$this->path($a->getAttribute('href'),$host);
-            if ($p && str_starts_with($p,$path.'/') && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host) && trim($a->textContent)!=='') $paths[rtrim($p,'/')]=true;
-        }
-        if (count($paths)<2 || count($paths)>12) throw new \RuntimeException('Navigation requires 1–11 discovered child pages.');
+        $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
+        $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
+        if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Navigation requires up to 12 discovered pages, including at least one content page.');
         $rows=[]; $nodes=[];
         foreach (array_keys($paths) as $p) {
             $slug='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
@@ -272,17 +266,15 @@ class IndexController extends AbstractActionController
     }
     private function batchPlan($host,$path,$source,$siteId)
     {
-        $doc=$this->document($host,$path); $paths=[$path=>true];
-        foreach ($doc->getElementsByTagName('a') as $a) {
-            $p=$this->path($a->getAttribute('href'),$host);
-            if ($p && str_starts_with($p,$path.'/') && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host) && trim($a->textContent)!=='') $paths[rtrim($p,'/')]=true;
-        }
-        if (count($paths)<2 || count($paths)>12) throw new \RuntimeException('Batch requires 1–11 discovered child pages.');
+        $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
+        $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
+        if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Batch requires up to 12 discovered pages, including at least one content page.');
         $rows=[]; $blocked=false; $slugs=[];
         foreach (array_keys($paths) as $p) {
             $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null];
             try {
                 $preview=$this->preview($host,$p===$path?$this->validExhibit($p):$this->validPage($p),$source); $row['title']=$preview['title'];
+                if (rtrim(parse_url($preview['resolved_url'],PHP_URL_PATH),'/')!==$p) throw new \RuntimeException('Page redirects to another candidate path; review the source before importing.');
                 if ($p===$path) {
                     $xp=new \DOMXPath($doc); $root=$xp->query('//*[@id="content"]')->item(0);
                     if (!$root || !$preview['title']) throw new \RuntimeException('Landing content not found.');
@@ -303,9 +295,23 @@ class IndexController extends AbstractActionController
         }
         return ['rows'=>$rows,'blocked'=>$blocked,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows],JSON_THROW_ON_ERROR))];
     }
+    private function exhibitionPages($doc,$host,$path,$resolvedPath,$includeRoot)
+    {
+        $first=rtrim($resolvedPath,'/'); $pages=[];
+        if ($includeRoot || $first!==$path) {
+            $pages[$first]=trim((new \DOMXPath($doc))->query('//h1')->item(0)?->textContent ?? '') ?: basename($first);
+        }
+        foreach ($doc->getElementsByTagName('a') as $a) {
+            $p=$this->path($a->getAttribute('href'),$host,$resolvedPath);
+            if ($p && str_starts_with($p,$path.'/') && !str_contains($p,'?') && !str_contains($p,'#') && !$this->itemId($p,$host) && trim($a->textContent)!=='') {
+                $p=rtrim($p,'/'); if (!isset($pages[$p])) $pages[$p]=trim($a->textContent);
+            }
+        }
+        return $pages;
+    }
     private function preview($host,$path,$source)
     {
-        $doc = $this->document($host,$path);
+        $doc = $this->document($host,$path,$resolvedPath);
         $xp = new \DOMXPath($doc);
         $root = null; $selector = '';
         foreach (['//*[@id="exhibit-blocks"]','//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-blocks ")]','//*[@id="exhibit-page"]','//*[@id="exhibit"]','//*[@id="content"]','//main'] as $query) {
@@ -315,7 +321,7 @@ class IndexController extends AbstractActionController
         if (!$root) throw new \RuntimeException('No recognizable content container found; inspect source HTML.');
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
-        $result = ['title'=>$title,'url'=>$source.$path,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50];
+        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $node) {
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[]];
@@ -410,7 +416,7 @@ class IndexController extends AbstractActionController
         }
         $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
         $slug=substr($slug,0,100);
-        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['title'],$grid,$blocks],JSON_THROW_ON_ERROR))];
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks],JSON_THROW_ON_ERROR))];
     }
     private function gridBlock(array $block, int $span, string $position='auto'): array
     {
@@ -441,18 +447,107 @@ class IndexController extends AbstractActionController
         if (preg_match('~^/(?:items/show|exhibits/show/[^/]+/item)/([1-9][0-9]{0,9})/?$~D',$parts['path'] ?? '',$m)) return (int)$m[1];
         return null;
     }
-    private function path($href,$host)
+    private function path($href,$host,$basePath='/exhibits/browse')
     {
-        return self::normalizeExhibitPath($href,$host);
+        return self::normalizeExhibitPath($href,$host,$basePath);
     }
-    private function document($host,$path)
+    public static function fetchSource($host,$path,$resolve=null,$request=null)
     {
-        $ip=gethostbyname($host);
-        if (!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4|FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)) throw new \RuntimeException('Source did not resolve to a public IPv4 address.');
-        $ch=curl_init('https://'.$host.$path); $body='';
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.7.2',CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body) { if(strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
+        if (!preg_match('~^[a-z0-9][a-z0-9-]*\.omeka\.net$~D',$host)) throw new \RuntimeException('Invalid source hostname.');
+        $initialPath=parse_url($path,PHP_URL_PATH);
+        if (preg_match('~^/exhibits/show/([^/]+)(?:/|$)~D',(string)$initialPath,$m)) {
+            $scope='/exhibits/show/'.$m[1];
+        } elseif (preg_match('~^/exhibits(?:/browse)?/?$~D',(string)$initialPath)) {
+            $scope=null;
+        } else throw new \RuntimeException('Invalid source request path.');
+        $current=self::redirectPath($host,$path,'/',$scope);
+        $seen=[]; $hops=0;
+        while (true) {
+            if (isset($seen[$current])) throw new \RuntimeException('Redirect rejected: redirect loop detected.');
+            $seen[$current]=true;
+            $ip=$resolve ? $resolve($host) : gethostbyname($host);
+            if (!self::publicAddress($ip)) throw new \RuntimeException('Source request rejected: hostname did not resolve to a public IPv4 address.');
+            $response=$request ? $request($host,$current,$ip) : self::sourceRequest($host,$current,$ip);
+            $status=$response['status'];
+            if ($status===200) return ['body'=>$response['body'],'path'=>$current];
+            if (!in_array($status,[301,302,303,307,308],true)) throw new \RuntimeException('Source request failed (HTTP '.$status.').');
+            if ($hops>=5) throw new \RuntimeException('Redirect rejected: maximum of five hops exceeded.');
+            if (!isset($response['location']) || !is_string($response['location']) || $response['location']==='') throw new \RuntimeException('Redirect rejected: missing or ambiguous Location header.');
+            $current=self::redirectPath($host,$response['location'],$current,$scope);
+            ++$hops;
+        }
+    }
+    private static function publicAddress($ip)
+    {
+        if (!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4|FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE)) return false;
+        $octets=array_values(unpack('C4',inet_pton($ip)));
+        [$a,$b,$c]=$octets;
+        return !($a===0 || $a===10 || $a===127 || $a>=224
+            || ($a===100 && $b>=64 && $b<=127) || ($a===169 && $b===254)
+            || ($a===172 && $b>=16 && $b<=31)
+            || ($a===192 && (($b===0 && ($c===0 || $c===2)) || ($b===88 && $c===99) || $b===168))
+            || ($a===198 && ($b===18 || $b===19 || ($b===51 && $c===100)))
+            || ($a===203 && $b===0 && $c===113));
+    }
+    private static function redirectPath($host,$location,$base,$scope)
+    {
+        if (!is_string($location) || $location==='' || strlen($location)>4096 || preg_match('~[\x00-\x20\x7f\\\\]~',$location) || preg_match('~%(?![0-9a-fA-F]{2})~',$location)) throw new \RuntimeException('Redirect rejected: malformed destination URL.');
+        $parts=parse_url($location);
+        if ($parts===false || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])) throw new \RuntimeException('Redirect rejected: malformed destination URL or credentials.');
+        if (isset($parts['scheme']) && strtolower($parts['scheme'])!=='https') throw new \RuntimeException('Redirect rejected: only HTTPS is permitted.');
+        if (isset($parts['host']) && strtolower($parts['host'])!==$host) throw new \RuntimeException('Redirect rejected: destination hostname differs from the source.');
+        if (isset($parts['port']) && $parts['port']!==443) throw new \RuntimeException('Redirect rejected: destination port is not permitted.');
+        if (isset($parts['scheme']) && !isset($parts['host'])) throw new \RuntimeException('Redirect rejected: malformed destination URL.');
+        $path=$parts['path']??'';
+        $baseParts=parse_url($base);
+        if ($path==='') {
+            $path=isset($parts['host']) ? '/' : ($baseParts['path']??'/');
+        } elseif ($path[0]!=='/') {
+            $basePath=$baseParts['path']??'/';
+            $path=substr($basePath,0,strrpos($basePath,'/')+1).$path;
+        }
+        $trailing=substr($path,-1)==='/'; $segments=[];
+        foreach (explode('/',$path) as $segment) {
+            if ($segment==='' || $segment==='.') continue;
+            if ($segment==='..') { array_pop($segments); continue; }
+            $decoded=rawurldecode($segment);
+            if (!preg_match('~^[A-Za-z0-9_.-]+$~D',$decoded) || $decoded==='.' || $decoded==='..') throw new \RuntimeException('Redirect rejected: malformed or unsafe destination path.');
+            $segments[]=$segment;
+        }
+        $path='/'.implode('/',$segments).($trailing && $segments ? '/' : '');
+        if ($scope===null) {
+            if (!preg_match('~^/exhibits(?:/browse)?/?$~D',$path)) throw new \RuntimeException('Redirect rejected: destination is outside the exhibition directory.');
+        } elseif ($path!==$scope && $path!==$scope.'/' && !str_starts_with($path,$scope.'/')) {
+            throw new \RuntimeException('Redirect rejected: destination is outside the selected exhibition.');
+        } elseif (isset($parts['query'])) {
+            throw new \RuntimeException('Redirect rejected: exhibition destination must not have a query string.');
+        } elseif (preg_match('~^'.preg_quote($scope,'~').'/item/[1-9][0-9]*/?$~D',$path)) {
+            throw new \RuntimeException('Redirect rejected: item URLs are not exhibition pages.');
+        }
+        $query=$parts['query']??'';
+        if ($query!=='' && !preg_match('~^page=[1-9][0-9]*$~D',$query)) throw new \RuntimeException('Redirect rejected: only directory pagination queries are permitted.');
+        return $path.($query!==''?'?'.$query:'');
+    }
+    private static function sourceRequest($host,$path,$ip)
+    {
+        $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $headerBytes=0; $headersTooLarge=false;
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.1',
+            CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$headerBytes,&$headersTooLarge) {
+                $headerBytes+=strlen($header);
+                if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
+                if (preg_match('~^HTTP/\\S+\\s+\\d{3}~i',$header)) $location=null;
+                elseif (stripos($header,'Location:')===0) $location=$location===null ? trim(substr($header,9)) : false;
+                return strlen($header);
+            },
+            CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body) { if(strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
         $ok=curl_exec($ch); $status=curl_getinfo($ch,CURLINFO_RESPONSE_CODE); $err=curl_error($ch); curl_close($ch);
-        if (!$ok || $status!==200) throw new \RuntimeException('Source request failed (HTTP '.$status.'). '.$err.' Redirects are not followed in this prototype.');
-        $doc=new \DOMDocument(); $doc->loadHTML($body,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING); return $doc;
+        if (!$ok) throw new \RuntimeException('Source request failed (HTTP '.$status.'): '.($headersTooLarge?'response headers exceed size limit':$err));
+        return ['status'=>$status,'body'=>$body,'location'=>$location];
+    }
+    protected function document($host,$path,&$resolvedPath=null)
+    {
+        $response=self::fetchSource($host,$path);
+        $resolvedPath=$response['path'];
+        $doc=new \DOMDocument(); $doc->loadHTML($response['body'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING); return $doc;
     }
 }
