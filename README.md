@@ -1,4 +1,4 @@
-# Express Exhibit Importer 0.0.8
+# Express Exhibit Importer 0.0.9
 
 Author: Tyler M. James. License: GPL-3.0-or-later.
 
@@ -10,7 +10,7 @@ Place the module in `modules/ExpressExhibitImporter` within an Omeka S installat
 
 ## Current functionality and limitations
 
-- Discovers exhibitions and candidate page links from public Omeka.net HTML. Discovery is heuristic and may be incomplete; only HTTPS Omeka.net roots are accepted and redirects are not followed.
+- Discovers exhibitions and candidate page links from public Omeka.net HTML. Exhibition directories are scanned across bounded pagination, relative and absolute exhibition links are accepted within the source host, and duplicate links are removed in document order. Source-reported and successfully discovered counts are displayed, with an incomplete-discovery warning. Discovery remains bounded and heuristic; only HTTPS Omeka.net roots are accepted and redirects are not followed.
 - Previews extracted text, images, captions, links, layouts, and original-to-local item matches. Creation supports selected layouts and requires unambiguous item mappings and exactly one media file per matched item. Review accessibility warnings and extracted content.
 - Creates individual pages or batches on private sites after confirmation. Batch preflight checks supported pages and duplicate slugs; a batch is limited to 12 pages and is not atomic. Landing-page extraction is paragraph-only. Inspect partial results before retrying; rollback is not available.
 - Previews and can apply experimental nested navigation for existing batch-imported pages on private sites after explicit confirmation. Nested navigation and frontend rendering were verified in the runtime test described below; homepage behavior has not been verified. Check the site navigation editor and homepage manually.
@@ -23,7 +23,7 @@ The test also verified duplicate page prevention, recognition of an existing exh
 
 ## Known limitations
 
-- Discovery identified 17 of the 19 exhibitions reported by the source website.
+- Discovery is heuristic and may not discover every publicly listed exhibition. Source-reported and successfully discovered counts are shown when available, but network or page-layout changes can prevent a complete scan.
 - Image orientation issues were observed in the local thumbnail-generation environment.
 - Alternative text requires human review.
 - Automatic rollback is not yet implemented.

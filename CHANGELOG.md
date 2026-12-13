@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.9 (experimental)
+
+- Improved exhibition-directory discovery for the source browse route: added bounded pagination scanning, relative and absolute same-host link handling, duplicate removal, source-reported count extraction, and incomplete-discovery/network warnings. The repository-verified gap was not a 19-exhibition hardcode: the prior parser recognized only an exact `?page=N` pagination shape, started from `/exhibits`, and used a narrower relative/absolute URL rule, so extra query parameters or relative link forms could leave later directory entries undiscovered.
+- Preserved document order and increased the bounded discovery limit to 20 directory pages and 100 exhibitions. Discovery still does not follow redirects or bypass public/private visibility.
+- Added sanitized HTML fixture coverage for single-page and paginated directories, relative and absolute links, duplicates, invalid links, source count reporting, and network/error handling. Automated validation is distinct from Omeka S runtime testing.
+- Known limitation: live source discovery could not be validated from this environment because the source host is currently DNS-unresolvable. Runtime behavior remains to be confirmed in Omeka Test Center.
+
 ## 0.0.8 (experimental)
 
 - Added preview and confirmed application of nested navigation for existing batch-imported pages on private sites, with conflict checks. Homepage behavior remains unverified.
