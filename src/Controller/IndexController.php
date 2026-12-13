@@ -380,7 +380,7 @@ class IndexController extends AbstractActionController
             $previewRoot->appendChild($previewNode);
             foreach ((new \DOMXPath($previewDoc))->query('.//img[@src]',$previewNode) as $img) $img->setAttribute('src',self::urlWithoutQuery($img->getAttribute('src')));
             foreach ((new \DOMXPath($previewDoc))->query('.//iframe[@src]',$previewNode) as $iframe) {
-                if (self::describePdfViewer($iframe->getAttribute('src'),$host)['valid']) {
+                if (self::describePdfEmbed($iframe->getAttribute('src'),$host)['valid']) {
                     $iframe->parentNode->replaceChild($previewDoc->createComment('PDF attachment represented by native media'),$iframe);
                 }
             }
@@ -399,9 +399,9 @@ class IndexController extends AbstractActionController
                 $caption=$captions[$index];
                 $captionHtml=$caption===null ? null : ($caption===false ? '' : $this->safeText($caption,$context,$b['format_warnings']));
                 if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='iframe') {
-                    $pdf=self::describePdfViewer($mediaNode->getAttribute('src'),$host);
+                    $pdf=self::describePdfEmbed($mediaNode->getAttribute('src'),$host);
                     if ($pdf['valid']) {
-                        $b['attachments'][]=['type'=>'pdf','id'=>$this->mediaItemIdForNode($xp,$mediaNode,$node,$host),'caption'=>$captionHtml,'alt'=>null,'class'=>'','src'=>$pdf['file_url'],'path'=>parse_url($pdf['file_url'],PHP_URL_PATH) ?: ''];
+                        $b['attachments'][]=['type'=>'pdf','id'=>$this->mediaItemIdForNode($xp,$mediaNode,$node,$host),'caption'=>$captionHtml,'alt'=>null,'class'=>'','src'=>$pdf['source_identity'],'path'=>parse_url($pdf['source_identity'],PHP_URL_PATH) ?: ''];
                     } else {
                         $embed=self::describeEmbed($mediaNode);
                         $embed['type']=$embed['provider']==='Internet Archive video'?'video':'unsupported';
@@ -432,7 +432,7 @@ class IndexController extends AbstractActionController
             $result['blocks'][]=$b;
         }
         foreach ($xp->query('.//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]', $root) as $iframe) {
-            if (self::describePdfViewer($iframe->getAttribute('src'),$host)['valid']) {
+            if (self::describePdfEmbed($iframe->getAttribute('src'),$host)['valid']) {
                 if ($blocks->length) {
                     $insideBlock=false;
                     for ($ancestor=$iframe->parentNode; $ancestor instanceof \DOMElement && $ancestor!==$root; $ancestor=$ancestor->parentNode) {
@@ -521,7 +521,8 @@ class IndexController extends AbstractActionController
             '/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html',
         ];
         if ($viewer===false || strtolower($viewer['scheme']??'')!=='https' || strtolower($viewer['host']??'')!==strtolower($host)
-            || isset($viewer['user']) || isset($viewer['pass']) || isset($viewer['port']) || isset($viewer['fragment'])
+            || isset($viewer['user']) || isset($viewer['pass']) || isset($viewer['port'])
+            || (isset($viewer['fragment']) && !preg_match('~^locale=[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?$~D',$viewer['fragment']))
             || !in_array($viewer['path']??'',$allowedPaths,true)) return $result;
         $file=null;
         foreach (explode('&',$viewer['query']??'') as $pair) {
@@ -531,17 +532,36 @@ class IndexController extends AbstractActionController
             $file=rawurldecode($value);
         }
         if (!is_string($file) || $file==='' || strlen($file)>4096 || preg_match('~[\x00-\x20\x7f\\\\]~',$file) || preg_match('~%(?![0-9a-fA-F]{2})~',$file)) return $result;
-        $source=parse_url($file);
-        $decodedPath=$source===false?'':rawurldecode($source['path']??'');
-        if ($source===false || strtolower($source['scheme']??'')!=='https' || strtolower($source['host']??'')!==strtolower($host)
-            || isset($source['user']) || isset($source['pass']) || isset($source['port']) || isset($source['fragment'])
-            || preg_match('~%(?:2f|5c)~i',$source['path']??'')
-            || !preg_match('~^/files/original/.+\.pdf$~iD',$decodedPath)
-            || preg_match('~(?:^|/)\.{1,2}(?:/|$)~',$decodedPath)) return $result;
-        $result['valid']=true;
-        $result['file_url']=self::urlWithoutQuery($file);
-        $result['reason']='Validated local PdfEmbed viewer; the viewer itself will not be migrated.';
-        return $result;
+        $source=self::describePdfSourceUrl($file);
+        if (!$source['valid']) return $result;
+        return ['valid'=>true,'file_url'=>$source['url'],'source_identity'=>$source['identity'],'reason'=>'Validated Classic PdfEmbed viewer; the viewer itself will not be migrated.'];
+    }
+    private static function describePdfEmbed($url,$host)
+    {
+        $viewer=self::describePdfViewer($url,$host);
+        if ($viewer['valid']) return $viewer;
+        $source=self::describePdfSourceUrl($url);
+        return $source['valid']
+            ? ['valid'=>true,'file_url'=>$source['url'],'source_identity'=>$source['identity'],'reason'=>$source['reason']]
+            : $source;
+    }
+    private static function describePdfSourceUrl($url)
+    {
+        $result=['valid'=>false,'url'=>null,'identity'=>null,'reason'=>'Unsupported PDF source URL.'];
+        if (!is_string($url) || $url==='' || strlen($url)>8192 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) return $result;
+        $parts=parse_url($url);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
+            || !preg_match('~^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$~iD',$parts['host'])
+            || str_contains($parts['host'],'..')
+            || preg_match('~%(?:2f|5c|25(?:2e|2f|5c))~i',$parts['path']??'')) return $result;
+        $decodedPath=rawurldecode($parts['path']??'');
+        if (!preg_match('~\.pdf$~iD',$decodedPath)
+            || preg_match('~(?:^|/)\.{1,2}(?:/|$)~',$decodedPath)
+            || preg_match('~(?:^|/)(?:%2e){1,2}(?:/|$)~i',$decodedPath)) return $result;
+        $identity=self::mediaUrlIdentity($url,'');
+        if ($identity===null || !str_starts_with($identity,'https://')) return $result;
+        return ['valid'=>true,'url'=>self::urlWithoutQuery($url),'identity'=>$identity,'reason'=>'Validated HTTPS PDF source; no remote request will be made.'];
     }
     private static function validTimelineSource($source)
     {
@@ -637,6 +657,7 @@ class IndexController extends AbstractActionController
         if (!empty($preview['standalone_attachments'])) throw new \RuntimeException('A PDF attachment is outside a recognized content block; its item and caption cannot be resolved safely.');
         $path = $this->validPage(parse_url($preview['url'],PHP_URL_PATH));
         $host=strtolower((string)parse_url($preview['url'],PHP_URL_HOST));
+        $sourceRoot=strtolower((string)parse_url($preview['url'],PHP_URL_SCHEME)).'://'.$host;
         if (!preg_match('~^[a-z0-9][a-z0-9-]*\.omeka\.net$~D',$host)) throw new \RuntimeException('Invalid source host for media resolution.');
         if ($preview['truncated'] || $preview['selector'] !== '//*[@id="exhibit-blocks"]' || !$preview['title']) throw new \RuntimeException('Unsupported or incomplete content container.');
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
@@ -651,18 +672,25 @@ class IndexController extends AbstractActionController
             if (!$b['attachments'] && !$supportedExternalMedia && $layout[1]!=='layout-text') throw new \RuntimeException('Unresolved image or multimedia attachment.');
             $attachments=[];
             foreach ($b['attachments'] as $a) {
-                if ($a['id']===null) throw new \RuntimeException('No unique original item link is associated with the '.strtoupper($a['type']).' attachment.');
-                $matches=$b['items'][$a['id']] ?? [];
-                if (count($matches)!==1) throw new \RuntimeException('Missing or ambiguous mapping for original item '.($a['id'] ?? 'unknown').'.');
-                if ($a['caption']===null) throw new \RuntimeException('Ambiguous caption for '.$a['type'].' attachment on original item '.$a['id'].'.');
-                $item=$this->api->read('items',(int)$matches[0]['item_id'])->getContent();
-                if ((int)$item->id()!==(int)$matches[0]['item_id']) throw new \RuntimeException('Local item mapping did not resolve to the expected item.');
-                $resolution=($a['type']??'image')==='pdf'
-                    ? $this->resolvePdfMedia($host,(int)$a['id'],$a['src']??'',$item)
-                    : $this->resolveMedia($host,(int)$a['id'],$a['src']??'',$item);
+                if ($a['caption']===null) throw new \RuntimeException('Ambiguous caption for '.$a['type'].' attachment'.($a['id']!==null?' on original item '.$a['id']:'').'.');
+                if (($a['type']??'image')==='pdf' && $a['id']===null) {
+                    $resolution=$this->resolvePdfBySource($host,$a['src']??'',$sourceRoot);
+                    $item=$resolution['item'];
+                    $remoteItemId=$resolution['remote_item_id'];
+                } else {
+                    if ($a['id']===null) throw new \RuntimeException('No unique original item link is associated with the '.strtoupper($a['type']).' attachment.');
+                    $matches=$b['items'][$a['id']] ?? [];
+                    if (count($matches)!==1) throw new \RuntimeException('Missing or ambiguous mapping for original item '.($a['id'] ?? 'unknown').'.');
+                    $item=$this->api->read('items',(int)$matches[0]['item_id'])->getContent();
+                    if ((int)$item->id()!==(int)$matches[0]['item_id']) throw new \RuntimeException('Local item mapping did not resolve to the expected item.');
+                    $remoteItemId=(int)$a['id'];
+                    $resolution=($a['type']??'image')==='pdf'
+                        ? $this->resolvePdfMedia($host,$remoteItemId,$a['src']??'',$item)
+                        : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item);
+                }
                 $media=$resolution['media'];
                 $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>$a['caption']];
-                $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>(int)$a['id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
+                $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
                 $this->lastMediaResolutions=$mediaResolutions;
                 if (($a['type']??'image')==='image' && !$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
             }
@@ -827,15 +855,19 @@ class IndexController extends AbstractActionController
             if (!$owner || (int)$owner->id()!==$localItemId) throw new \RuntimeException('Local media ownership does not match the mapped item.');
             if (method_exists($localMedia,'mediaType') && in_array(strtolower((string)$localMedia->mediaType()),['application/pdf','application/x-pdf'],true)) $pdfMedia[]=$localMedia;
         }
-        $parts=parse_url($pdfUrl);
-        $decodedPath=$parts===false?'':rawurldecode($parts['path']??'');
-        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || strtolower($parts['host']??'')!==strtolower($host)
-            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
-            || preg_match('~%(?:2f|5c)~i',$parts['path']??'')
-            || !preg_match('~^/files/original/.+\.pdf$~iD',$decodedPath)
-            || preg_match('~(?:^|/)\.{1,2}(?:/|$)~',$decodedPath)) {
-            throw new MediaResolutionException('Missing PDF media: the PdfEmbed source URL is not a validated local original PDF.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
+        $sourceInfo=self::describePdfSourceUrl($pdfUrl);
+        if (!$sourceInfo['valid']) {
+            throw new MediaResolutionException('Missing PDF media: the PdfEmbed source URL is not a validated HTTPS PDF.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         }
+        $localMatches=[];
+        foreach ($pdfMedia as $localMedia) {
+            if (method_exists($localMedia,'source')) {
+                $localSource=self::describePdfSourceUrl((string)$localMedia->source());
+                if ($localSource['valid'] && $localSource['identity']===$sourceInfo['identity']) $localMatches[]=$localMedia;
+            }
+        }
+        if (count($localMatches)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple existing local PDF sources exactly match this embed URL.','ambiguous',$localItemId,array_map(fn($m)=>(int)$m->id(),$localMatches),'pdf');
+        if (!$localMatches) throw new MediaResolutionException('Missing PDF media: no existing local PDF source exactly matches this embed URL.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
         } catch (RemoteFileOwnershipException $e) {
@@ -843,16 +875,16 @@ class IndexController extends AbstractActionController
         } catch (\RuntimeException|\JsonException $e) {
             throw new MediaResolutionException('Missing PDF media: Classic Files API metadata is unavailable; a PDF cannot be selected safely.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         }
-        $sourceIdentity=self::mediaUrlIdentity($pdfUrl,$host);
         $matched=[];
         foreach ($files as $file) {
-            $sameUrl=false;
-            foreach (self::fileUrlValues($file['file_urls']??null) as $url) {
-                if ($sourceIdentity!==null && self::mediaUrlIdentity($url,$host)===$sourceIdentity) { $sameUrl=true; break; }
+            $signals=[];
+            $originalFilename=$file['original_filename']??null;
+            if (is_string($originalFilename) && str_contains($originalFilename,'://')) $signals[]=$originalFilename;
+            array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+            foreach ($signals as $signal) {
+                $identity=self::describePdfSourceUrl($signal);
+                if ($identity['valid'] && $identity['identity']===$sourceInfo['identity']) { $matched[]=$file; break; }
             }
-            $filename=$file['original_filename']??null;
-            $sameFilename=is_string($filename) && rawurldecode(basename($parts['path']))===rawurldecode($filename);
-            if ($sameUrl || $sameFilename) $matched[]=$file;
         }
         if (count($matched)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple Classic file records match this PdfEmbed source.','ambiguous',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         if (!$matched) throw new MediaResolutionException('Missing PDF media: no Classic file record matches this PdfEmbed source.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
@@ -860,26 +892,98 @@ class IndexController extends AbstractActionController
         if (!in_array(strtolower((string)($file['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
             throw new MediaResolutionException('Unsupported PDF media: Classic file metadata does not confirm a PDF MIME type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         }
-        $originalUrls=self::fileUrlValues($file['file_urls']['original']??null);
-        $filename=$file['original_filename']??null;
-        $candidate=[];
-        foreach ($pdfMedia as $localMedia) {
-            $source=(string)$localMedia->source();
-            $localMatch=false;
-            if ($originalUrls) {
-                foreach ($originalUrls as $url) {
-                    $identity=self::mediaUrlIdentity($url,$host);
-                    if ($identity!==null && $identity===self::mediaUrlIdentity($source,$host)) { $localMatch=true; break; }
-                }
-            } elseif (is_string($filename) && self::sourceMatchesFilename($source,$filename,$host)) {
-                $localMatch=true;
-            }
-            if ($localMatch) $candidate[]=$localMedia;
+        return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
+    }
+    private function resolvePdfBySource($host,$pdfUrl,$source)
+    {
+        $sourceInfo=self::describePdfSourceUrl($pdfUrl);
+        if (!$sourceInfo['valid']) throw new MediaResolutionException('Missing PDF media: the embedded source is not a validated HTTPS PDF URL.','missing',0,[],'pdf');
+        $prefix=self::urlWithoutQuery($sourceInfo['identity']);
+        $localCandidates=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id WHERE LOWER(m.media_type) IN (?, ?) AND m.source IS NOT NULL AND LOWER(SUBSTR(m.source, 1, LENGTH(?))) = LOWER(?)',
+            ['application/pdf','application/x-pdf',$prefix,$prefix]
+        );
+        $candidates=[];
+        foreach ($localCandidates as $candidate) {
+            $localSource=self::describePdfSourceUrl((string)($candidate['source']??''));
+            if (!isset($candidate['media_id'],$candidate['item_id'],$candidate['source'],$candidate['media_type'])
+                || !is_numeric($candidate['media_id']) || !is_numeric($candidate['item_id'])
+                || !in_array(strtolower((string)$candidate['media_type']),['application/pdf','application/x-pdf'],true)
+                || !$localSource['valid'] || $localSource['identity']!==$sourceInfo['identity']) continue;
+            $candidates[(int)$candidate['media_id']]=$candidate;
         }
-        if (count($candidate)===1) return ['media'=>$candidate[0],'method'=>'Exact Classic PDF file source match'];
-        $candidateIds=array_map(fn($m)=>(int)$m->id(),count($candidate)?$candidate:array_merge($pdfMedia,$media));
-        if (count($candidate)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple local PDF files match the Classic file source.','ambiguous',$localItemId,$candidateIds,'pdf');
-        throw new MediaResolutionException('Missing PDF media: no local PDF source matches the Classic file metadata.','missing',$localItemId,$candidateIds,'pdf');
+        if (count($candidates)>1) {
+            $localIds=array_values(array_unique(array_map(fn($candidate)=>(int)$candidate['item_id'],$candidates)));
+            throw new MediaResolutionException('Ambiguous PDF media: multiple existing local PDF sources exactly match this embed URL.','ambiguous',count($localIds)===1?$localIds[0]:0,array_keys($candidates),'pdf');
+        }
+        if (!$candidates) throw new MediaResolutionException('Missing PDF media: no existing local PDF source exactly matches this embed URL.','missing',0,[],'pdf');
+        $candidate=reset($candidates);
+        $localItemId=(int)$candidate['item_id'];
+        $mappings=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+            [$localItemId,$source.'/api',$source.'/api/','item']
+        );
+        $remoteIds=[];
+        foreach ($mappings as $mapping) {
+            $remoteId=$mapping['remote_id']??null;
+            if (is_numeric($remoteId) && (int)$remoteId>0) $remoteIds[(int)$remoteId]=true;
+        }
+        if (count($remoteIds)>1) throw new MediaResolutionException('Ambiguous PDF media: the local item has multiple Classic Importer mappings for this source endpoint.','ambiguous',$localItemId,[array_key_first($candidates)],'pdf');
+        if (!$remoteIds) throw new MediaResolutionException('Missing PDF media: the exact local PDF source has no Classic Importer mapping for the selected source endpoint.','missing',$localItemId,[array_key_first($candidates)],'pdf');
+        $remoteItemId=(int)array_key_first($remoteIds);
+        $item=$this->api->read('items',$localItemId)->getContent();
+        if ((int)$item->id()!==$localItemId) throw new \RuntimeException('Mapped local item did not resolve to the expected item.');
+        $mediaMatches=[];
+        $itemMedia=$item->media();
+        if (!is_iterable($itemMedia)) throw new \RuntimeException('Local item media collection is unavailable.');
+        foreach (is_array($itemMedia)?$itemMedia:iterator_to_array($itemMedia) as $localMedia) {
+            if (!method_exists($localMedia,'id') || (int)$localMedia->id()!==(int)$candidate['media_id']) continue;
+            if (!method_exists($localMedia,'item') || !method_exists($localMedia,'source') || !method_exists($localMedia,'mediaType')) throw new \RuntimeException('Local PDF media ownership or metadata cannot be verified.');
+            $owner=$localMedia->item();
+            if (!$owner || (int)$owner->id()!==$localItemId) throw new \RuntimeException('Local PDF media ownership does not match the mapped item.');
+            $localSource=self::describePdfSourceUrl((string)$localMedia->source());
+            if (!in_array(strtolower((string)$localMedia->mediaType()),['application/pdf','application/x-pdf'],true)
+                || !$localSource['valid'] || $localSource['identity']!==$sourceInfo['identity']) {
+                throw new \RuntimeException('Local PDF media metadata does not match the exact embedded source URL.');
+            }
+            $mediaMatches[]=$localMedia;
+        }
+        if (count($mediaMatches)!==1) throw new \RuntimeException('The exact local PDF media could not be verified on its mapped item.');
+        try {
+            $remoteFiles=$this->remoteFiles($host,$remoteItemId);
+        } catch (RemoteFileOwnershipException $e) {
+            throw new MediaResolutionException('Missing PDF media: the Classic Files API returned a file associated with a different mapped item.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
+        } catch (\RuntimeException|\JsonException $e) {
+            throw new MediaResolutionException('Missing PDF media: Classic Files API metadata is unavailable for the selected source item.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
+        }
+        $matched=[];
+        foreach ($remoteFiles as $remoteFile) {
+            $signals=[];
+            $originalFilename=$remoteFile['original_filename']??null;
+            if (is_string($originalFilename) && str_contains($originalFilename,'://')) $signals[]=['kind'=>'original_filename','value'=>$originalFilename];
+            foreach (self::fileUrlValues($remoteFile['file_urls']['original']??null) as $url) $signals[]=['kind'=>'file_urls.original','value'=>$url];
+            foreach ($signals as $signal) {
+                $identity=self::describePdfSourceUrl($signal['value']);
+                if ($identity['valid'] && $identity['identity']===$sourceInfo['identity']) {
+                    $matched[(int)$remoteFile['id']]['file']=$remoteFile;
+                    $matched[(int)$remoteFile['id']]['signals'][$signal['kind']]=true;
+                }
+            }
+        }
+        if (count($matched)>1) throw new MediaResolutionException('Ambiguous PDF media: multiple Classic files exactly match the embedded source URL.','ambiguous',$localItemId,[(int)$candidate['media_id']],'pdf');
+        if (!$matched) throw new MediaResolutionException('Missing PDF media: no Classic file metadata exactly matches this PDF source URL.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
+        $remoteMatch=reset($matched);
+        $remoteFile=$remoteMatch['file'];
+        if (!in_array(strtolower((string)($remoteFile['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
+            throw new MediaResolutionException('Unsupported PDF media: the matching Classic file does not have a PDF MIME type.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
+        }
+        $signalNames=implode(' and ',array_keys($remoteMatch['signals']));
+        return [
+            'media'=>$mediaMatches[0],
+            'item'=>$item,
+            'remote_item_id'=>$remoteItemId,
+            'method'=>'Exact embedded PDF URL match via Classic '.$signalNames,
+        ];
     }
     private function remoteFiles($host,$remoteItemId)
     {
