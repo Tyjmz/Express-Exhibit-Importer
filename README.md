@@ -17,16 +17,18 @@ Place the module in `modules/ExpressExhibitImporter` within an Omeka S installat
 
 ## Runtime testing
 
+Version 0.0.9 was successfully runtime-verified against the source directory. The source contained 19 exhibitions: 17 publicly available and two private. The module discovered all 17 public exhibitions and accurately reported the unauthenticated source count. Independent cURL checks confirmed the directory count and HTTP 404 responses for the private exhibitions; the project lead subsequently confirmed their private status in the source administrative dashboard. No discovery bug was demonstrated. The module respects source visibility restrictions and currently supports publicly accessible exhibitions only.
+
 Version 0.0.8 was successfully tested with Omeka S 4.1.1 in a Windows XAMPP development environment, using the Researching the Redwoods exhibition source and a private destination test site. The Books: Rare and Local exhibition migration created five native Omeka S pages, resolved eleven existing media attachments, and prepared eighteen native content blocks. It preserved exhibition narratives, captions, and curator attribution, and reconstructed native grid layouts and multi-image galleries.
 
 The test also verified duplicate page prevention, recognition of an existing exhibition navigation hierarchy, reconstruction of nested exhibition navigation, preservation of the existing Browse navigation link, and frontend navigation rendering and functionality. These are runtime results for this test case, not a guarantee of compatibility with other exhibitions.
 
 ## Known limitations
 
-- Discovery is heuristic and may not discover every publicly listed exhibition. Source-reported and successfully discovered counts are shown when available, but network or page-layout changes can prevent a complete scan.
+- Only publicly accessible exhibitions are supported; the module respects source visibility restrictions. Discovery is heuristic, and network or page-layout changes can affect results.
 - Image orientation issues were observed in the local thumbnail-generation environment.
 - Alternative text requires human review.
 - Automatic rollback is not yet implemented.
-- Broader compatibility, security, and accessibility testing remain necessary.
+- Broader pagination, compatibility, regression, security, and accessibility testing remain outstanding.
 
 The interface retains development-specific defaults for a source site and original item ID. Replace them with values appropriate to your own import.
