@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.8 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
@@ -16,7 +16,7 @@
 <ul><?php foreach ($matches as $match): ?><li>Original <?= $e($remote) ?> → <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$match['item_id'],'action'=>'show'])) ?>">Local item <?= $e($match['item_id']) ?></a></li><?php endforeach; ?></ul>
 <?php endif; ?>
 <?php if (in_array($mode,['discover','pages'],true) && !$error): ?>
-<h2><?= $mode==='discover'?'Exhibitions':'Candidate pages' ?> (<?= count($exhibits) ?>)</h2>
+<h2><?= $mode==='discover'?'Exhibitions':'Candidate pages' ?> (<?= count($exhibits) ?><?php if ($mode==='discover' && $reportedExhibitCount !== null): ?> discovered; <?= $e($reportedExhibitCount) ?> reported by source<?php endif; ?>)</h2>
 <ul><?php foreach ($exhibits as $ex): ?><li><a href="<?= $e($ex['url']) ?>"><?= $e($ex['title']) ?></a><?php if($mode==='discover'): ?> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'pages','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Discover pages</a> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview exhibition import</a> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'navigation','exhibit'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview navigation</a><?php endif; ?> — <a href="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'preview','page'=>parse_url($ex['url'],PHP_URL_PATH)])) ?>">Preview content</a></li><?php endforeach; ?></ul>
 <?php endif; ?>
 <?php foreach ($notes as $note): ?><p><?= $e($note) ?></p><?php endforeach; ?>

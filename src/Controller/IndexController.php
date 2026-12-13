@@ -14,6 +14,7 @@ class IndexController extends AbstractActionController
         $mode = $this->params()->fromQuery('mode', '');
          $siteId=0; $path=''; $batch = null; $batchCreated = []; $sites = []; $plan = null; $created = null; $token = '';
         $navPlan = null; $navSaved = false; $error = null; $matches = []; $exhibits = []; $notes = []; $preview = null;
+        $reportedExhibitCount = null;
         try {
             if (!preg_match('~^https://([a-z0-9][a-z0-9-]*\.omeka\.net)/?$~iD', $source, $m)) {
                 throw new \RuntimeException('Enter an HTTPS Omeka.net site root (no path or API key).');
@@ -75,21 +76,17 @@ class IndexController extends AbstractActionController
                 if (!ctype_digit($remote) || (int)$remote < 1 || strlen($remote)>10) throw new \RuntimeException('Enter a positive original item ID.');
                 $matches = $this->db->fetchAllAssociative('SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?', [$source.'/api', $source.'/api/', 'item', (int)$remote]);
             } elseif ($mode === 'discover') {
-                $queue = ['/exhibits']; $seen = []; $found = [];
-                while ($queue && count($seen)<10) {
-                    $path = array_shift($queue); if (isset($seen[$path])) continue; $seen[$path]=true;
-                    $doc = $this->document($host,$path);
-                    foreach ($doc->getElementsByTagName('a') as $a) {
-                        $p = $this->path($a->getAttribute('href'),$host);
-                        if ($p && preg_match('~^/exhibits/show/[^/?#]+/?$~D',$p)) {
-                            $p=rtrim($p,'/'); $label=trim($a->textContent); if ($label !== '' && !isset($found[$p])) $found[$p]=$label;
-                        } elseif ($p && preg_match('~^/exhibits(?:/browse)?/?\?page=[0-9]+$~D',$p) && !isset($seen[$p])) $queue[]=$p;
-                    }
+                $discovery = $this->discoverExhibitions($host,$source);
+                $exhibits = $discovery['exhibits'];
+                $reportedExhibitCount = $discovery['reported_count'];
+                $notes = array_merge($notes,$discovery['notes']);
+                if ($reportedExhibitCount !== null && count($exhibits) < $reportedExhibitCount) {
+                    $notes[]='Warning: discovery is incomplete. The source reports '.$reportedExhibitCount.' exhibitions, but '.count($exhibits).' were successfully discovered.';
+                } elseif ($discovery['network_error']) {
+                    $notes[]='Warning: discovery encountered a network or directory error; the displayed count may be incomplete.';
+                } elseif (!$exhibits) {
+                    $notes[]='No exhibit links detected. The directory may use a different layout.';
                 }
-                if ($queue) $notes[]='Directory scan capped at 10 pages.';
-                foreach (array_slice($found,0,30,true) as $path=>$label) $exhibits[]=['title'=>$label,'url'=>$source.$path];
-                if (count($found)>30) $notes[]='Results capped at 30 exhibits.';
-                if (!$exhibits) $notes[]='No exhibit links detected. The directory may use a different layout.';
              } elseif ($mode === 'preview') {
                 $path = (string)$this->params()->fromQuery('page','');
                 if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_%.-]+(?:/[a-zA-Z0-9_%.-]+)*/?$~D',$path) || preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)~',$path)) throw new \RuntimeException('Invalid exhibit page path.');
@@ -112,8 +109,126 @@ class IndexController extends AbstractActionController
                 $notes[]='Page links are candidates in document order; hierarchy and completeness are not yet verified.';
             }
         } catch (\Throwable $e) { $error = $e instanceof \Doctrine\DBAL\Exception ? 'Mapping lookup failed. Verify Classic Importer is installed and its tables exist.' : $e->getMessage(); }
-        $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved'));
+        $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','reportedExhibitCount','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved'));
         $view->setTemplate('express-exhibit-importer/admin/index/index'); return $view;
+    }
+    public function discoverExhibitions($host,$source,$fetchDocument=null)
+    {
+        $queue=['/exhibits/browse']; $seen=[]; $found=[]; $reportedCount=null; $notes=[]; $networkError=false;
+        while ($queue && count($seen)<20) {
+            $path=array_shift($queue);
+            if (isset($seen[$path])) continue;
+            $seen[$path]=true;
+            try {
+                $doc=$fetchDocument ? $fetchDocument($host,$path) : $this->document($host,$path);
+            } catch (\Throwable $e) {
+                $networkError=true;
+                $notes[]='Directory request failed for '.$path.': '.$e->getMessage();
+                if ($path === '/exhibits/browse' && !in_array('/exhibits',$queue,true) && !isset($seen['/exhibits'])) $queue[]='/exhibits';
+                continue;
+            }
+            if ($reportedCount===null) $reportedCount=self::extractSourceReportedCount($doc);
+            foreach (self::extractExhibitionLinks($doc,$host,$path) as $exhibit) {
+                if (count($found)>=100) break;
+                $found[$exhibit['path']]=$exhibit['title'];
+            }
+            foreach (self::extractDirectoryPageLinks($doc,$host,$path) as $page) {
+                if (!isset($seen[$page]) && !in_array($page,$queue,true)) $queue[]=$page;
+            }
+        }
+        if (count($seen)>=20 && $queue) $notes[]='Directory scan capped at 20 pages.';
+        if (count($found)>=100) $notes[]='Results capped at 100 exhibitions.';
+        $exhibits=[];
+        foreach ($found as $exhibitPath=>$title) {
+            $exhibits[]=['title'=>$title,'url'=>$source.$exhibitPath];
+        }
+        return ['exhibits'=>$exhibits,'reported_count'=>$reportedCount,'notes'=>$notes,'network_error'=>$networkError];
+    }
+    public static function normalizeExhibitPath($href,$host,$basePath='/exhibits/browse')
+    {
+        $href=trim((string)$href);
+        if ($href==='') return null;
+        if (preg_match('~[\x00-\x20\\\\]~',$href)) return null;
+        $parts=parse_url($href);
+        if ($parts===false || isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])) return null;
+        if (isset($parts['host'])) {
+            if (strtolower($parts['host'])!==strtolower($host) || (($parts['scheme']??'') !== '' && strtolower($parts['scheme'])!=='https')) return null;
+        } elseif (isset($parts['scheme'])) {
+            return null;
+        }
+        $path=$parts['path']??'';
+        if ($path==='') return null;
+        if ($path[0] !== '/') {
+            $baseDir=rtrim(str_replace('\\','/',dirname($basePath)),'/');
+            $path=($baseDir==='/'?'':''.$baseDir.'/').$path;
+        }
+        $path=preg_replace('~/+~','/',$path);
+        $segments=[];
+        foreach (explode('/',trim($path,'/')) as $segment) {
+            if ($segment==='') continue;
+            if ($segment==='.' ) continue;
+            if ($segment==='..') { array_pop($segments); continue; }
+            $segments[]=$segment;
+        }
+        $path='/'.implode('/',$segments);
+        if (isset($parts['query']) && $parts['query']!=='' ) $path.='?'.$parts['query'];
+        return $path;
+    }
+    public static function extractExhibitionLinks(\DOMDocument $doc,$host,$basePath='/exhibits/browse')
+    {
+        $found=[];
+        foreach ($doc->getElementsByTagName('a') as $anchor) {
+            $href=$anchor->getAttribute('href');
+            $path=self::normalizeExhibitPath($href,$host,$basePath);
+            if ($path===null) continue;
+            $path=parse_url($path,PHP_URL_PATH) ?: '';
+            if (!preg_match('~^/exhibits/show/[A-Za-z0-9_%.-]+/?$~D',$path)) continue;
+            $path=rtrim($path,'/');
+            if (preg_match('~(?:^|/)(?:\.{1,2})(?:/|$)~',$path)) continue;
+            $title=trim(preg_replace('/\s+/u',' ',trim($anchor->textContent)));
+            if ($title==='') continue;
+            if (!isset($found[$path])) $found[$path]=$title;
+        }
+        $results=[];
+        foreach ($found as $path=>$title) $results[]=['path'=>$path,'title'=>$title];
+        return $results;
+    }
+    public static function extractDirectoryPageLinks(\DOMDocument $doc,$host,$basePath='/exhibits/browse')
+    {
+        $pages=[];
+        foreach ($doc->getElementsByTagName('a') as $anchor) {
+            $href=$anchor->getAttribute('href');
+            $path=self::normalizeExhibitPath($href,$host,$basePath);
+            if ($path===null) continue;
+            $parts=parse_url($path);
+            $directoryPath=$parts['path']??'';
+            $query=$parts['query']??'';
+            if (!preg_match('~^/exhibits(?:/browse)?/?$~D',$directoryPath)) continue;
+            parse_str($query,$params);
+            if (!isset($params['page']) || !is_string($params['page']) && !is_int($params['page'])) continue;
+            if (!preg_match('/^[1-9][0-9]*$/D',(string)$params['page'])) continue;
+            $normalized=$directoryPath.'?page='.(int)$params['page'];
+            if (!in_array($normalized,$pages,true)) $pages[]=$normalized;
+        }
+        return $pages;
+    }
+    public static function extractSourceReportedCount(\DOMDocument $doc)
+    {
+        $body=$doc->getElementsByTagName('body')->item(0);
+        $text=$body ? ' '.$body->textContent.' ' : ' ';
+        $text=preg_replace('/\s+/u',' ',trim($text));
+        $patterns=[
+            '~\b([0-9]{1,4})\s+(?:exhibitions?|exhibits)\b~iu',
+            '~\b(?:exhibitions?|exhibits)\s*\(?\s*([0-9]{1,4})\s*\)?\b~iu',
+            '~\b(?:of|total)\s+([0-9]{1,4})(?:\s+(?:exhibitions?|exhibits))?\b~iu',
+        ];
+        foreach ($patterns as $pattern) {
+            if (preg_match($pattern,$text,$match)) {
+                $count=(int)$match[1];
+                if ($count>0 && $count<=100000) return $count;
+            }
+        }
+        return null;
     }
     private function navigationPlan($host,$path,$source,$siteId)
     {
@@ -238,7 +353,7 @@ class IndexController extends AbstractActionController
     }
     private function validExhibit($path)
     {
-        if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_-]+$~D',$path)) throw new \RuntimeException('Select an exhibition root.');
+        if (!preg_match('~^/exhibits/show/[A-Za-z0-9_%.-]+$~D',$path) || preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)~',$path)) throw new \RuntimeException('Select an exhibition root.');
         return $path;
     }
     private function validPage($path)
@@ -328,9 +443,7 @@ class IndexController extends AbstractActionController
     }
     private function path($href,$host)
     {
-        if (str_starts_with($href,'/exhibits')) return $href;
-        if (str_starts_with($href,'https://'.$host.'/exhibits')) return substr($href,strlen('https://'.$host));
-        return null;
+        return self::normalizeExhibitPath($href,$host);
     }
     private function document($host,$path)
     {
