@@ -1,0 +1,39 @@
+# Credentials and local environment
+.env
+.env.*
+!.env.example
+.envrc
+auth.json
+credentials.json
+secrets.json
+*.key
+*.pem
+config/database.ini
+config/local.config.php
+config/*.local.php
+config/*.local.ini
+
+# Local dependencies and build artifacts
+/vendor/
+/node_modules/
+/composer.phar
+
+# Test and development caches
+/.phpunit.cache/
+/.phpunit.result.cache
+/.php-cs-fixer.cache
+/.phpstan/
+/.idea/
+/.vscode/
+
+# Temporary files, logs, and local backups
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+*.bak
+*.sql
+*.sql.gz
+.DS_Store
+Thumbs.db
