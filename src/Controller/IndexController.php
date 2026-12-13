@@ -379,8 +379,9 @@ class IndexController extends AbstractActionController
             $previewNode=$previewDoc->importNode($node,true);
             $previewRoot->appendChild($previewNode);
             foreach ((new \DOMXPath($previewDoc))->query('.//img[@src]',$previewNode) as $img) $img->setAttribute('src',self::urlWithoutQuery($img->getAttribute('src')));
+            $pageUrl=$source.$resolvedPath;
             foreach ((new \DOMXPath($previewDoc))->query('.//iframe[@src]',$previewNode) as $iframe) {
-                if (self::describePdfEmbed($iframe->getAttribute('src'),$host)['valid']) {
+                if (self::describePdfEmbed($iframe->getAttribute('src'),$host,$pageUrl)['valid']) {
                     $iframe->parentNode->replaceChild($previewDoc->createComment('PDF attachment represented by native media'),$iframe);
                 }
             }
@@ -399,13 +400,18 @@ class IndexController extends AbstractActionController
                 $caption=$captions[$index];
                 $captionHtml=$caption===null ? null : ($caption===false ? '' : $this->safeText($caption,$context,$b['format_warnings']));
                 if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='iframe') {
-                    $pdf=self::describePdfEmbed($mediaNode->getAttribute('src'),$host);
+                    $pdf=self::describePdfEmbed($mediaNode->getAttribute('src'),$host,$pageUrl);
                     if ($pdf['valid']) {
                         $b['attachments'][]=['type'=>'pdf','id'=>$this->mediaItemIdForNode($xp,$mediaNode,$node,$host),'caption'=>$captionHtml,'alt'=>null,'class'=>'','src'=>$pdf['source_identity'],'path'=>parse_url($pdf['source_identity'],PHP_URL_PATH) ?: ''];
                     } else {
                         $embed=self::describeEmbed($mediaNode);
                         $embed['type']=$embed['provider']==='Internet Archive video'?'video':'unsupported';
                         $embed['caption_html']=$captionHtml;
+                        $embed['pdf_candidate']=$pdf['candidate'];
+                        if ($pdf['candidate']) {
+                            $embed['pdf_stage']=$pdf['stage'];
+                            $embed['reason']=$pdf['reason'];
+                        }
                         $b['embeds'][]=$embed;
                     }
                     continue;
@@ -432,7 +438,9 @@ class IndexController extends AbstractActionController
             $result['blocks'][]=$b;
         }
         foreach ($xp->query('.//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]', $root) as $iframe) {
-            if (self::describePdfEmbed($iframe->getAttribute('src'),$host)['valid']) {
+            $pageUrl=$source.$resolvedPath;
+            $pdf=self::describePdfEmbed($iframe->getAttribute('src'),$host,$pageUrl);
+            if ($pdf['valid']) {
                 if ($blocks->length) {
                     $insideBlock=false;
                     for ($ancestor=$iframe->parentNode; $ancestor instanceof \DOMElement && $ancestor!==$root; $ancestor=$ancestor->parentNode) {
@@ -444,6 +452,11 @@ class IndexController extends AbstractActionController
             }
             $embed=self::describeEmbed($iframe);
             $embed['type']=$embed['provider']==='Internet Archive video'?'video':'unsupported';
+            $embed['pdf_candidate']=$pdf['candidate'];
+            if ($pdf['candidate']) {
+                $embed['pdf_stage']=$pdf['stage'];
+                $embed['reason']=$pdf['reason'];
+            }
             $result['embeds'][]=$embed;
             if ($blocks->length) {
                 $insideBlock=false;
@@ -511,11 +524,15 @@ class IndexController extends AbstractActionController
         $result['url']=$url;
         return $result;
     }
-    private static function describePdfViewer($url,$host)
+    private static function describePdfViewer($url,$host,$baseUrl=null)
     {
-        $result=['valid'=>false,'file_url'=>null,'reason'=>'Unsupported PDF viewer URL.'];
-        if (!is_string($url) || $url==='' || strlen($url)>8192 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) return $result;
-        $viewer=parse_url($url);
+        $result=['valid'=>false,'file_url'=>null,'reason'=>'Unsupported PDF viewer URL.','stage'=>'viewer URL validation'];
+        $viewerUrl=self::resolveHttpsReference($url,$host,$baseUrl);
+        if ($viewerUrl===null) {
+            $result['reason']='PDF viewer URL could not be safely resolved as HTTPS.';
+            return $result;
+        }
+        $viewer=parse_url($viewerUrl);
         $allowedPaths=[
             '/plugins/PdfEmbed/pdf-embed-js/web/viewer.html',
             '/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html',
@@ -523,45 +540,185 @@ class IndexController extends AbstractActionController
         if ($viewer===false || strtolower($viewer['scheme']??'')!=='https' || strtolower($viewer['host']??'')!==strtolower($host)
             || isset($viewer['user']) || isset($viewer['pass']) || isset($viewer['port'])
             || (isset($viewer['fragment']) && !preg_match('~^locale=[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?$~D',$viewer['fragment']))
-            || !in_array($viewer['path']??'',$allowedPaths,true)) return $result;
+            || !in_array($viewer['path']??'',$allowedPaths,true)) {
+            $result['reason']='PDF viewer host or path is not approved.';
+            return $result;
+        }
         $file=null;
         foreach (explode('&',$viewer['query']??'') as $pair) {
-            if ($pair==='' || !str_contains($pair,'=')) return $result;
+            if ($pair==='' || !str_contains($pair,'=')) {
+                $result['reason']='PDF viewer configuration is malformed.';
+                return $result;
+            }
             [$key,$value]=explode('=',$pair,2);
-            if (rawurldecode($key)!=='file' || $file!==null) return $result;
+            if (rawurldecode($key)!=='file' || $file!==null) {
+                $result['reason']='PDF viewer must contain exactly one file parameter and no other query parameters.';
+                return $result;
+            }
             $file=rawurldecode($value);
         }
-        if (!is_string($file) || $file==='' || strlen($file)>4096 || preg_match('~[\x00-\x20\x7f\\\\]~',$file) || preg_match('~%(?![0-9a-fA-F]{2})~',$file)) return $result;
-        $source=self::describePdfSourceUrl($file);
-        if (!$source['valid']) return $result;
-        return ['valid'=>true,'file_url'=>$source['url'],'source_identity'=>$source['identity'],'reason'=>'Validated Classic PdfEmbed viewer; the viewer itself will not be migrated.'];
+        if (!is_string($file) || $file==='' || strlen($file)>4096 || preg_match('~[\x00-\x20\x7f\\\\]~',$file) || preg_match('~%(?![0-9a-fA-F]{2})~',$file)) {
+            $result['reason']='PDF viewer file parameter is malformed or unsafe.';
+            return $result;
+        }
+        $fileParts=parse_url($file);
+        if ($fileParts===false || strtolower($fileParts['scheme']??'')!=='https' || !isset($fileParts['host'])) {
+            $result['reason']='PDF viewer file parameter must contain an absolute HTTPS URL.';
+            $result['stage']='PDF viewer file parameter';
+            return $result;
+        }
+        $source=self::describePdfReference($file,$host,$viewerUrl);
+        if (!$source['valid']) {
+            $result['reason']='PDF viewer file parameter failed '.$source['stage'].': '.$source['reason'];
+            $result['stage']='PDF viewer file parameter';
+            return $result;
+        }
+        return ['valid'=>true,'file_url'=>$source['url'],'source_identity'=>$source['identity'],'reason'=>'Validated Classic PdfEmbed viewer; the viewer itself will not be migrated.','stage'=>'validated'];
     }
-    private static function describePdfEmbed($url,$host)
+    private static function describePdfEmbed($url,$host,$baseUrl=null)
     {
-        $viewer=self::describePdfViewer($url,$host);
-        if ($viewer['valid']) return $viewer;
-        $source=self::describePdfSourceUrl($url);
-        return $source['valid']
-            ? ['valid'=>true,'file_url'=>$source['url'],'source_identity'=>$source['identity'],'reason'=>$source['reason']]
-            : $source;
+        $candidate=self::isPdfCandidate($url);
+        $viewerUrl=self::resolveHttpsReference($url,$host,$baseUrl);
+        $viewerParts=$viewerUrl===null?false:parse_url($viewerUrl);
+        $viewerPaths=[
+            '/plugins/PdfEmbed/pdf-embed-js/web/viewer.html',
+            '/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html',
+        ];
+        if ($viewerParts!==false && in_array($viewerParts['path']??'',$viewerPaths,true)) {
+            $viewer=self::describePdfViewer($url,$host,$baseUrl);
+            $viewer['candidate']=true;
+            return $viewer;
+        }
+        if (!$candidate) return ['valid'=>false,'candidate'=>false,'stage'=>'classification','reason'=>'Not a recognized PDF attachment.'];
+        $source=self::describePdfReference($url,$host,$baseUrl);
+        $source['candidate']=true;
+        if ($source['valid']) {
+            $source['file_url']=$source['url'];
+            $source['source_identity']=$source['identity'];
+            $source['reason']='Validated HTTPS PDF source; no remote request will be made.';
+        }
+        return $source;
+    }
+    private static function isPdfCandidate($url)
+    {
+        if (!is_string($url) || $url==='' || strlen($url)>8192) return false;
+        $parts=parse_url($url);
+        if ($parts===false) return false;
+        $path=(string)($parts['path']??'');
+        return preg_match('~\.pdf$~iD',rawurldecode($path))===1
+            || preg_match('~/plugins/PdfEmbed/(?:pdf-embed-js/|views/shared/pdf-embed-js/)web/viewer\.html$~iD',$path)===1;
+    }
+    private static function resolveHttpsReference($url,$host,$baseUrl=null)
+    {
+        if (!is_string($url) || $url==='' || strlen($url)>8192 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) return null;
+        if (str_starts_with($url,'//')) return 'https:'.$url;
+        $parts=parse_url($url);
+        if ($parts===false) return null;
+        if (isset($parts['scheme'])) return strtolower($parts['scheme'])==='https'?$url:null;
+        if (isset($parts['host']) || isset($parts['user']) || isset($parts['pass'])) return null;
+        if (!is_string($host) || !preg_match('~^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$~iD',$host) || str_contains($host,'..')) return null;
+        $path=(string)($parts['path']??'');
+        if ($path==='' || preg_match('~(?:^|/)\.{1,2}(?:/|$)~',$path) || preg_match('~%(?:2f|5c|25(?:2e|2f|5c))~i',$path)) return null;
+        if (str_starts_with($url,'/')) return 'https://'.strtolower($host).$url;
+        if ($baseUrl===null || !str_starts_with(strtolower($baseUrl),'https://')) return null;
+        $base=parse_url($baseUrl);
+        if ($base===false || strtolower($base['host']??'')!==strtolower($host) || isset($base['user']) || isset($base['pass']) || isset($base['port'])) return null;
+        $directory=rtrim(dirname((string)($base['path']??'/')),'/.');
+        return 'https://'.strtolower($host).$directory.'/'.$url;
+    }
+    private static function describePdfReference($url,$host,$baseUrl=null)
+    {
+        $result=['valid'=>false,'url'=>null,'identity'=>null,'reason'=>'PDF URL could not be safely resolved.','stage'=>'URL normalization'];
+        $resolved=self::resolveHttpsReference($url,$host,$baseUrl);
+        if ($resolved===null) {
+            $unresolvedParts=is_string($url)?parse_url($url):false;
+            if ($unresolvedParts!==false && isset($unresolvedParts['port'])) {
+                $result['reason']='Explicit ports are not accepted in PDF source URLs.';
+            } elseif ($unresolvedParts!==false && (isset($unresolvedParts['user']) || isset($unresolvedParts['pass']))) {
+                $result['reason']='Credentials are not accepted in PDF source URLs.';
+            } elseif ($unresolvedParts!==false && isset($unresolvedParts['scheme']) && strtolower($unresolvedParts['scheme'])!=='https') {
+                $result['reason']='Only HTTPS PDF source URLs are accepted.';
+            } elseif (is_string($url) && preg_match('~[\x00-\x20\x7f\\\\]~',$url)) {
+                $result['reason']='Control characters or backslashes are not accepted in PDF source URLs.';
+            } elseif (is_string($url) && preg_match('~%(?![0-9a-fA-F]{2})~',$url)) {
+                $result['reason']='Malformed percent encoding in PDF source URL.';
+            }
+            return $result;
+        }
+        $parts=parse_url($resolved);
+        if ($parts===false) return $result;
+        if (isset($parts['fragment'])) {
+            if (!preg_match('~^(?:page=[0-9]{1,6}|zoom=(?:auto|page-fit|page-width|[0-9]{1,3}(?:\.[0-9]{1,2})?))$~iD',$parts['fragment'])) {
+                $result['reason']='Only standard PDF page or zoom fragments are accepted.';
+                $result['stage']='fragment validation';
+                return $result;
+            }
+            unset($parts['fragment']);
+            $resolved=self::buildUrl($parts);
+        }
+        $source=self::describePdfSourceUrl($resolved);
+        if (!$source['valid']) {
+            $result['reason']=$source['reason'];
+            $result['stage']='PDF source validation';
+            return $result;
+        }
+        return ['valid'=>true,'url'=>$source['url'],'identity'=>$source['identity'],'reason'=>$source['reason'],'stage'=>'validated'];
+    }
+    private static function buildUrl(array $parts)
+    {
+        $url=strtolower((string)($parts['scheme']??'https')).'://'.strtolower((string)($parts['host']??''));
+        if (isset($parts['port'])) $url.=':'.$parts['port'];
+        $url.=(string)($parts['path']??'/');
+        if (isset($parts['query'])) $url.='?'.$parts['query'];
+        return $url;
     }
     private static function describePdfSourceUrl($url)
     {
-        $result=['valid'=>false,'url'=>null,'identity'=>null,'reason'=>'Unsupported PDF source URL.'];
-        if (!is_string($url) || $url==='' || strlen($url)>8192 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) return $result;
+        $result=['valid'=>false,'url'=>null,'identity'=>null,'reason'=>'Unsupported PDF source URL.','stage'=>'PDF source validation'];
+        if (!is_string($url) || $url==='' || strlen($url)>8192 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) {
+            $result['reason']='PDF source contains malformed encoding or unsafe characters.';
+            return $result;
+        }
         $parts=parse_url($url);
-        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
-            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
-            || !preg_match('~^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$~iD',$parts['host'])
+        if ($parts===false) {
+            $result['reason']='PDF source URL could not be parsed.';
+            return $result;
+        }
+        if (strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])) {
+            $result['reason']='PDF source must resolve to an absolute HTTPS URL.';
+            return $result;
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            $result['reason']='Credentials are not accepted in PDF source URLs.';
+            return $result;
+        }
+        if (isset($parts['port'])) {
+            $result['reason']='Explicit ports are not accepted in PDF source URLs.';
+            return $result;
+        }
+        if (isset($parts['fragment'])) {
+            $result['reason']='PDF source fragment was not normalized before validation.';
+            return $result;
+        }
+        if (!preg_match('~^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$~iD',$parts['host'])
             || str_contains($parts['host'],'..')
-            || preg_match('~%(?:2f|5c|25(?:2e|2f|5c))~i',$parts['path']??'')) return $result;
+            || preg_match('~%(?:2f|5c|25(?:2e|2f|5c))~i',$parts['path']??'')) {
+            $result['reason']='PDF source hostname or path encoding is not accepted.';
+            return $result;
+        }
         $decodedPath=rawurldecode($parts['path']??'');
         if (!preg_match('~\.pdf$~iD',$decodedPath)
             || preg_match('~(?:^|/)\.{1,2}(?:/|$)~',$decodedPath)
-            || preg_match('~(?:^|/)(?:%2e){1,2}(?:/|$)~i',$decodedPath)) return $result;
+            || preg_match('~(?:^|/)(?:%2e){1,2}(?:/|$)~i',$decodedPath)) {
+            $result['reason']='PDF source path must end in .pdf and cannot contain traversal segments.';
+            return $result;
+        }
         $identity=self::mediaUrlIdentity($url,'');
-        if ($identity===null || !str_starts_with($identity,'https://')) return $result;
-        return ['valid'=>true,'url'=>self::urlWithoutQuery($url),'identity'=>$identity,'reason'=>'Validated HTTPS PDF source; no remote request will be made.'];
+        if ($identity===null || !str_starts_with($identity,'https://')) {
+            $result['reason']='PDF source URL could not be normalized safely.';
+            return $result;
+        }
+        return ['valid'=>true,'url'=>self::urlWithoutQuery($url),'identity'=>$identity,'reason'=>'Validated HTTPS PDF source; no remote request will be made.','stage'=>'validated'];
     }
     private static function validTimelineSource($source)
     {
@@ -666,6 +823,11 @@ class IndexController extends AbstractActionController
         foreach ($preview['blocks'] as $b) {
             if ($b['truncated'] || !preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) throw new \RuntimeException('Unsupported layout or truncated block.');
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
+            foreach ($b['embeds']??[] as $embed) {
+                if (!empty($embed['pdf_candidate'])) {
+                    throw new \RuntimeException('Direct PDF recognition failed at '.$embed['pdf_stage'].': '.$embed['reason']);
+                }
+            }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
             $supportedExternalMedia=array_filter($b['embeds']??[],fn($embed)=>$embed['valid']);
             if (count($b['images'])!==count($imageAttachments)) throw new \RuntimeException('Unresolved image attachment.');
