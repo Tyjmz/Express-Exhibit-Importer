@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.9.1 (experimental)
+
+- Added bounded, manually validated same-host HTTPS redirects with public IPv4 checks on every hop, loop detection, and path restrictions. Source credentials and cookies are not forwarded.
+- Preserved exhibition identity when a root redirects to a content page, importing that page once as content and using it as the navigation root instead of inventing a landing page. Other candidate page redirects block batch creation for manual review.
+- Redirect handling has automated coverage but awaits runtime verification in Omeka Test Center. Existing compatibility, regression, security, and accessibility limitations remain.
+
 ## 0.0.9 (experimental)
 
 - Improved exhibition-directory discovery for the source browse route with bounded pagination scanning, relative and absolute same-host link handling, duplicate removal, source-reported count extraction, and incomplete-discovery/network warnings. Discovery remains bounded, preserves document order, and does not follow redirects or bypass source visibility restrictions.
