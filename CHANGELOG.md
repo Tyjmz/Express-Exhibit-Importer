@@ -2,10 +2,10 @@
 
 ## 0.0.9 (experimental)
 
-- Improved exhibition-directory discovery for the source browse route: added bounded pagination scanning, relative and absolute same-host link handling, duplicate removal, source-reported count extraction, and incomplete-discovery/network warnings. The repository-verified gap was not a 19-exhibition hardcode: the prior parser recognized only an exact `?page=N` pagination shape, started from `/exhibits`, and used a narrower relative/absolute URL rule, so extra query parameters or relative link forms could leave later directory entries undiscovered.
-- Preserved document order and increased the bounded discovery limit to 20 directory pages and 100 exhibitions. Discovery still does not follow redirects or bypass public/private visibility.
+- Improved exhibition-directory discovery for the source browse route with bounded pagination scanning, relative and absolute same-host link handling, duplicate removal, source-reported count extraction, and incomplete-discovery/network warnings. Discovery remains bounded, preserves document order, and does not follow redirects or bypass source visibility restrictions.
 - Added sanitized HTML fixture coverage for single-page and paginated directories, relative and absolute links, duplicates, invalid links, source count reporting, and network/error handling. Automated validation is distinct from Omeka S runtime testing.
-- Known limitation: live source discovery could not be validated from this environment because the source host is currently DNS-unresolvable. Runtime behavior remains to be confirmed in Omeka Test Center.
+- Runtime verification confirmed that the test source contained 19 exhibitions: 17 publicly available and two private. The module discovered all 17 public exhibitions and accurately reported the unauthenticated source count. Independent cURL checks confirmed the directory count and HTTP 404 responses for the private exhibitions; the project lead subsequently verified their private status in the source administrative dashboard. No discovery bug was demonstrated. The module respects source visibility restrictions and currently supports publicly accessible exhibitions only.
+- Broader pagination, compatibility, regression, security, and accessibility testing remain outstanding.
 
 ## 0.0.8 (experimental)
 
@@ -13,7 +13,7 @@
 - Organized the module metadata, configuration, controller, and view into their Omeka S module directories.
 - Runtime testing on Omeka S 4.1.1 in a Windows XAMPP development environment migrated the Books: Rare and Local exhibition from Researching the Redwoods to a private destination test site. The test created five native pages, resolved eleven existing media attachments, and prepared eighteen native content blocks. It preserved narratives, captions, and curator attribution, and reconstructed native grid layouts and multi-image galleries.
 - Runtime testing verified duplicate page prevention, recognition of an existing exhibition navigation hierarchy, reconstruction of nested exhibition navigation, preservation of the existing Browse navigation link, and frontend navigation rendering and functionality. These results apply to the tested exhibition and do not establish compatibility with other imports.
-- Known limitations: discovery identified 17 of the 19 exhibitions reported by the source website; image orientation issues were observed in the local thumbnail-generation environment; alternative text requires human review; and automatic rollback is not yet implemented. Broader compatibility, security, and accessibility testing remain necessary.
+- Known limitations: image orientation issues were observed in the local thumbnail-generation environment; alternative text requires human review; and automatic rollback is not yet implemented. Broader compatibility, security, and accessibility testing remain necessary.
 
 ## Earlier development milestones
 
