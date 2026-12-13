@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.9.1 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9.4 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">
@@ -25,6 +25,7 @@
 <h2><?= $e($preview['title']) ?></h2>
 <p><a href="<?= $e($preview['url']) ?>">View original page</a></p>
 <?php if ($preview['resolved_url']!==$preview['url']): ?><p>Resolved page: <a href="<?= $e($preview['resolved_url']) ?>"><?= $e($preview['resolved_url']) ?></a></p><?php endif; ?>
+<?php if ($preview['embeds']): ?><h3>External embeds require review</h3><p>No source iframe will be imported. Approved TimelineJS embeds use a descriptive external link because this importer has no secure native Omeka S rendering block for them. Unsupported content is not preserved.</p><ul><?php foreach ($preview['embeds'] as $embed): ?><li><?= $e($embed['provider']) ?> — <?= $e($embed['title']) ?> — <?= $embed['valid']?'Validated link fallback: '. $e($embed['url']):'Not imported: '.$e($embed['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 <p>Detected container: <code><?= $e($preview['selector']) ?></code>. Candidate blocks: <?= count($preview['blocks']) ?>. Broad containers may include navigation; extraction is not yet verified. Up to 50 blocks are shown.</p>
 <?php foreach ($preview['blocks'] as $i=>$b): ?>
 <section style="margin:1em 0;padding:1em;border:1px solid #ccc;overflow-wrap:anywhere">
@@ -43,7 +44,7 @@
 <?php if (!$b['items']): ?><p>No explicit item links detected.</p><?php endif; ?>
 <ul><?php foreach ($b['items'] as $id=>$matches): ?><li>Original <?= $e($id) ?> — <?= $matches===null?'Lookup unavailable':(count($matches)===1?'Matched':(count($matches)>1?'Ambiguous':'Missing')) ?><?php foreach ($matches ?? [] as $match): ?> — <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$match['item_id'],'action'=>'show'])) ?>">Local item <?= $e($match['item_id']) ?></a><?php endforeach; ?></li><?php endforeach; ?></ul>
 <details><summary>Links (<?= count($b['links']) ?>)</summary><ul><?php foreach ($b['links'] as $link): ?><li><?= $e($link['label']) ?> — <?= $e($link['href']) ?></li><?php endforeach; ?></ul></details>
-<details><summary>Extracted HTML (escaped, up to 100 KB)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere"><?= $e($b['html']) ?></pre></details>
+<details><summary>Extracted HTML (escaped, up to 100 KB)</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere"><?= $e($b['embeds']?'HTML omitted because it contains external embed URL parameters.':$b['html']) ?></pre></details>
 </section>
 <?php endforeach; ?>
 <?php endif; ?>
@@ -57,7 +58,8 @@
 <form method="post" action="<?= $e($action.'?'.http_build_query(['mode'=>'create','source'=>$source,'page'=>parse_url($preview['url'],PHP_URL_PATH)])) ?>">
 <input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($plan['fingerprint']) ?>">
 <label for="eei-site">Private destination site</label><select id="eei-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>"><?= $e($site->title()) ?></option><?php endforeach; ?></select>
-<label><input type="checkbox" name="confirm" value="yes" required> Create one new page; I have reviewed the source and matches.</label><button type="submit">Create test page</button>
+<label><input type="checkbox" name="confirm" value="yes" required> Create one new page; I have reviewed the source and matches.</label>
+<?php if ($plan['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed each external embed and approve the accessible link fallback; no iframe will be embedded.</label><?php endif; ?><button type="submit">Create test page</button>
 </form><?php else: ?><p>No private destination sites found.</p><?php endif; ?>
 <?php endif; ?>
 
@@ -67,8 +69,8 @@
 <?php foreach (['source'=>$source,'mode'=>'batch','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
 <label for="batch-site">Private destination site</label><select id="batch-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>" <?= $siteId===$site->id()?'selected':'' ?>><?= $e($site->title()) ?></option><?php endforeach; ?></select><button>Run preflight</button></form>
 <?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the resolved exhibition page; verify completeness. Existing single-page test imports may have different slugs.</p>
-<?php foreach ($batch['rows'] as $row): ?><section><h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a><?php if ($row['error']): ?><p>Blocked: <?= $e($row['error']) ?></p><?php else: ?><p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p><?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?><?php foreach ($row['plan']['blocks'] as $b): ?><?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['o:data']['html']) ?></pre><?php endif; ?><?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['o:caption']) ?></p><?php endforeach; ?><?php endforeach; ?><?php endif; ?></section><?php endforeach; ?>
-<?php if (!$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><button>Create exhibition pages</button></form><?php else: ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
+<?php foreach ($batch['rows'] as $row): ?><section><h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a><?php if ($row['error']): ?><p>Blocked: <?= $e($row['error']) ?></p><?php endif; ?><?php foreach ($row['embeds']??[] as $embed): ?><p>External embed: <?= $e($embed['provider']) ?> — <?= $embed['valid']?'validated link fallback':'unsupported; content not imported' ?> — <?= $e($embed['title']) ?><?php if (!$embed['valid']): ?> — <?= $e($embed['reason']) ?><?php endif; ?></p><?php endforeach; ?><?php if (!$row['error']): ?><p>Ready: <?= count($row['plan']['blocks']) ?> blocks; slug <?= $e($row['plan']['slug']) ?></p><?php foreach ($row['plan']['warnings'] as $warning): ?><p><?= $e($warning) ?></p><?php endforeach; ?><?php foreach ($row['plan']['blocks'] as $b): ?><?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['o:data']['html']) ?></pre><?php endif; ?><?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['o:caption']) ?></p><?php endforeach; ?><?php endforeach; ?><?php endif; ?></section><?php endforeach; ?>
+<?php if (!$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed each external embed and approve the accessible link fallbacks; no iframe will be embedded.</label><?php endif; ?><button>Create exhibition pages</button></form><?php else: ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
 <?php if ($mode==='batch-create'): ?><h2>Batch creation results</h2><p><?= count($batchCreated) ?> pages created. Navigation unchanged. If an error occurred, inspect these pages before retrying.</p><ul><?php foreach ($batchCreated as $r): ?><li><?= $e($r['title']) ?> — page ID <?= $e($r['id']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 
 <?php if ($mode==='navigation' && !$error): ?>

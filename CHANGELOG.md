@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.9.4 (experimental)
+
+- Detect external iframes in page extraction and preflight; validate TimelineJS against its exact HTTPS host, approved embed path, and allowlisted configuration parameters. Reject unsupported providers, paths, query keys, unsafe URLs, and temporary signing credentials without fetching embed URLs server-side.
+- Preserve validated TimelineJS configuration in a descriptive, accessible external link fallback. Since the current Omeka S page-block path has no secure provider-aware embed mechanism, no iframe is emitted and HTML Purifier remains unchanged. Require separate administrator approval for external embeds.
+- Surface unsupported embed loss, prevent title-only pages when unsupported removal leaves no substantive content, and add synthetic fixtures for valid, unsupported, standalone, and empty-page cases.
+- Increment module and administrative UI version to 0.0.9.4. Automated coverage is added; Omeka S 4.1.1 runtime verification remains outstanding.
+
 ## 0.0.9.1 (experimental)
 
 - Added bounded, manually validated same-host HTTPS redirects with public IPv4 checks on every hop, loop detection, and path restrictions. Source credentials and cookies are not forwarded.
