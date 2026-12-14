@@ -836,13 +836,22 @@ class IndexController extends AbstractActionController
             try {
             if ($b['truncated']) throw new \RuntimeException('Source block exceeds the supported size limit.');
             if (!preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) {
-                throw new \RuntimeException('Unsupported source layout; inspect this block and preserve any interactive content manually before importing.');
+                $reason=preg_match('~(?:^|\s)layout-geolocation-map(?:\s|$)~',$b['layout'])
+                    ? 'Interactive map layout is unsupported; review its locations manually. Source scripts, map tiles, and marker icons are not imported.'
+                    : 'Unsupported source layout; inspect this block and preserve any interactive content manually before importing.';
+                throw new \RuntimeException($reason);
             }
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
             foreach ($b['embeds']??[] as $embed) {
                 if (!empty($embed['pdf_candidate'])) {
                     throw new \RuntimeException('Direct PDF recognition failed at '.$embed['pdf_stage'].': '.$embed['reason']);
                 }
+            }
+            $hasSourceText=preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$b['text'])!=='';
+            $hasReferenceMarkup=preg_match('~\b(?:id|name)\s*=\s*["\']~i',$b['html'])===1;
+            if (!$hasSourceText && !$b['attachments'] && !$b['images'] && empty($b['embeds']) && !$hasReferenceMarkup) {
+                $warnings[]=$this->blockDiagnostic($blockIndex+1,$b,'Empty source block was omitted; no narrative or attachments were detected.');
+                continue;
             }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
             $supportedExternalMedia=array_filter($b['embeds']??[],fn($embed)=>$embed['valid']);
@@ -969,7 +978,10 @@ class IndexController extends AbstractActionController
             $blocks[]=$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$fallback.'</p>']],12,'1');
             $warnings[]=$embed['valid']?$embed['provider'].' content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.':'Unsupported external embed detected; its interactive content was not imported.';
         }
-        if (!$substantiveContent) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
+        if (!$substantiveContent) {
+            $emptyBlockDiagnostics=$warnings?implode(' ',$warnings).' ':'';
+            throw new \RuntimeException($emptyBlockDiagnostics.'No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
+        }
         foreach ($preview['embeds']??[] as $embed) {
             if ($embed['valid']) $warnings[]=$embed['provider'].' content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.';
             else $warnings[]='Unsupported external embed detected; its interactive content was not imported.';
