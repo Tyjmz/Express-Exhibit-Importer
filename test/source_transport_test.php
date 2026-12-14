@@ -24,6 +24,7 @@ namespace ExpressExhibitImporter\Controller {
 namespace {
 require_once __DIR__.'/../src/Controller/IndexController.php';
 use ExpressExhibitImporter\Controller\IndexController;
+use ExpressExhibitImporter\Controller\SourceRateLimitException;
 function checkTransport($condition,$message) { if (!$condition) throw new RuntimeException('FAIL: '.$message); }
 function expectTransportFailure($responsesToUse,$expected) {
     global $responses;
@@ -63,5 +64,38 @@ expectApiTransportFailure('/api/files?item=42&page=1&per_page=50',[['status'=>30
 expectTransportFailure([['status'=>302,'headers'=>["Location: /exhibits/show/example/first\r\n","Location: /exhibits/show/example/second\r\n"]]],'ambiguous Location');
 expectTransportFailure([['status'=>200,'body'=>str_repeat('x',2000001)]],'body write error');
 expectTransportFailure([['status'=>200,'headers'=>[str_repeat('x',65537)]]],'headers exceed size limit');
+$before=time();
+$responses=[['status'=>429,'headers'=>["Retry-After: 120\r\n"],'body'=>str_repeat('x',2000001)]]; $calls=[];
+try { IndexController::fetchSource('example.omeka.net','/api/files?item=42&page=1&per_page=50',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+catch (SourceRateLimitException $e) {
+    checkTransport($e->retryAt >= $before+120 && $e->retryAt <= time()+120,'numeric Retry-After yields a retry deadline');
+    checkTransport(str_contains($e->getMessage(),'HTTP 429') && str_contains($e->getMessage(),'120 seconds') && str_contains($e->getMessage(),'/api/files') && !str_contains($e->getMessage(),'item=42'),'rate limit diagnostic includes safe path and guidance');
+}
+checkTransport(count($calls)===1,'429 is not automatically retried, even with a large response body');
+$deadline=time()+3600; $date=gmdate('D, d M Y H:i:s',$deadline).' GMT';
+$responses=[['status'=>429,'headers'=>["Retry-After: $date\r\n"]]];
+try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+catch (SourceRateLimitException $e) { checkTransport($e->retryAt===$deadline && str_contains($e->getMessage(),$date),'HTTP-date Retry-After is reported and enforced'); }
+foreach ([gmdate('l, d-M-y H:i:s',$deadline).' GMT',gmdate('D M ', $deadline).sprintf('%2d',gmdate('j',$deadline)).gmdate(' H:i:s Y',$deadline)] as $date) {
+    $responses=[['status'=>429,'headers'=>["Retry-After: $date\r\n"]]];
+    try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+    catch (SourceRateLimitException $e) { checkTransport($e->retryAt===$deadline,'obsolete HTTP-date format is accepted'); }
+}
+foreach ([
+    ["Retry-After: nonsense\r\n"],
+    ["Retry-After: Mon, 31 Feb 2025 12:00:00 GMT\r\n"],
+    ["Retry-After: 10\r\n","Retry-After: 20\r\n"],
+    [],
+] as $headers) {
+    $responses=[['status'=>429,'headers'=>$headers]];
+    try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+    catch (SourceRateLimitException $e) { checkTransport($e->retryAt===null && str_contains($e->getMessage(),'contact the source administrator'),'missing, invalid, or ambiguous Retry-After gives conservative guidance'); }
+}
+$responses=[['status'=>302,'headers'=>["Location: /exhibits/show/example/first\r\n","Retry-After: 100\r\n"]],['status'=>429]]; $calls=[];
+try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+catch (SourceRateLimitException $e) { checkTransport($e->retryAt===null && count($calls)===2,'redirect headers do not leak into a later 429'); }
+$responses=[['status'=>429,'headers'=>["Retry-After: 10\r\n",str_repeat('x',65537)]]]; $calls=[];
+try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
+catch (SourceRateLimitException $e) { checkTransport($e->retryAt===null && count($calls)===1,'429 remains fatal when response headers exceed the limit'); }
 echo "Source transport tests passed\n";
 }

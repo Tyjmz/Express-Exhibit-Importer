@@ -9,7 +9,7 @@
 <button name="mode" value="discover">Discover exhibitions</button>
 <button name="mode" value="match">Check item mapping</button>
 </form>
-<?php if ($error): ?><p role="alert"><?= $e($error) ?></p><?php endif; ?>
+<?php if ($error): ?><p role="alert"><strong>Import stopped:</strong> <?= $e($error) ?></p><?php endif; ?>
 <?php if ($mode==='match' && !$error): ?>
 <h2>Mapping results</h2>
 <p><?= count($matches)===1?'One existing item matched.':(count($matches)>1?'Ambiguous match; manual review required.':'No existing item matched.') ?></p>

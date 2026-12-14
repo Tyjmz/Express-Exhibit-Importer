@@ -85,6 +85,7 @@ class MultimediaController extends IndexController {
     public $html;
     public $records=[];
     public $queries=[];
+    public $rateLimited=false;
     protected function document($host,$path,&$resolvedPath=null) {
         $resolvedPath=$path;
         $doc=new DOMDocument();
@@ -93,6 +94,7 @@ class MultimediaController extends IndexController {
     }
     protected function fileApiPage($host,$path) {
         $this->queries[]=$path;
+        if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
         return $this->records;
     }
 }
@@ -121,6 +123,28 @@ class BatchActionController extends MultimediaBatchController {
         public function __construct($post) { $this->post=$post; }
         public function isPost() { return $this->post; }
     }; }
+}
+class TransportBatchActionController extends IndexController {
+    public $input;
+    public $isPost=false;
+    public $pages=[];
+    public $requests=[];
+    public $rateLimitedPath=null;
+    public function params() { return $this->input; }
+    public function getRequest() { return new class($this->isPost) {
+        private $post;
+        public function __construct($post) { $this->post=$post; }
+        public function isPost() { return $this->post; }
+    }; }
+    protected function sourceFetch($host,$path) {
+        return self::fetchSource($host,$path,fn($host)=>'93.184.216.34',function($host,$path,$ip) {
+            $this->requests[]=$path;
+            if ($path===$this->rateLimitedPath) return ['status'=>429,'body'=>'','retry_after'=>'120'];
+            if (str_starts_with($path,'/api/files?')) return ['status'=>200,'body'=>'[]'];
+            if (!isset($this->pages[$path])) throw new RuntimeException('Unexpected synthetic request: '.$path);
+            return ['status'=>200,'body'=>$this->pages[$path]];
+        });
+    }
 }
 class BatchActionApi extends MultimediaApi {
     public $created=[];
@@ -273,6 +297,15 @@ $historicalLocalRow=['media_id'=>1903,'item_id'=>700,'source'=>$historicalPdf,'m
     [[1903,$historicalPdf,'application/pdf']]
 );
 [$directPreview,$directPlan]=multimediaPlan($directController);
+[$limitedPdf,$limitedPdfItem]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
+$limitedPdf->rateLimited=true;
+foreach ([
+    fn()=>(new ReflectionMethod(IndexController::class,'resolvePdfMedia'))->invoke($limitedPdf,'example.omeka.net',42,$historicalPdf,$limitedPdfItem),
+    fn()=>multimediaPlan($limitedPdf),
+] as $attempt) {
+    try { $attempt(); throw new RuntimeException('Expected PDF rate limit'); }
+    catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) { multimediaCheck(str_contains($e->getMessage(),'429'),'PDF media resolution preserves the rate-limit failure'); }
+}
 $protocolRelativeRecord=pdfRecord('application/pdf',$historicalPdf,'https://d1234567890.cloudfront.net/current-storage-name.pdf',42,908);
 [$protocolRelativeController]=directPdfController($protocolRelativePdf,[$historicalLocalRow],[['remote_id'=>42]],[$protocolRelativeRecord],[[1903,$historicalPdf,'application/pdf']]);
 [$protocolRelativePreview,$protocolRelativePlan]=multimediaPlan($protocolRelativeController);
@@ -577,6 +610,52 @@ $actionDb->conflict=false;
 $action->pages['/exhibits/show/synthetic/signed']=str_replace('signature=second','signature=third',$action->pages['/exhibits/show/synthetic/signed']);
 $createdAction=$action->indexAction()->data;
 multimediaCheck(!$createdAction['error'] && count($actionApi->created)===2 && count($createdAction['batchCreated'])===2,'a reviewed batch can be created after unsupported embed signing rotates');
+
+\Laminas\Session\Container::$values=[];
+[, $transportItem]=multimediaController([[1,'example.jpg','image/jpeg']]);
+$transportApi=new BatchActionApi($transportItem);
+$transportAction=new TransportBatchActionController(new MultimediaDatabase(),$transportApi);
+$transportAction->input=new BatchActionParams();
+$transportAction->input->query=['source'=>'https://example.omeka.net','exhibit'=>'/exhibits/show/synthetic','mode'=>'batch','site_id'=>1];
+$transportRoot='/exhibits/show/synthetic'; $transportPage=$transportRoot.'/first'; $transportLast=$transportRoot.'/last';
+$transportAction->pages=[
+    $transportRoot=>'<h1>Exhibit</h1><div id="content"><p>Introduction.</p><a href="'.$transportPage.'">First</a><a href="'.$transportLast.'">Last</a></div>',
+    $transportPage=>$captionPreviewController->html,
+    $transportLast=>'<h1>Last</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Original text.</p></div></div>',
+];
+$transportReview=$transportAction->indexAction()->data;
+multimediaCheck(!$transportReview['error'] && !$transportReview['batch']['blocked'] && count(array_filter($transportAction->requests,fn($p)=>$p===$transportRoot))===1,'preflight fetches the landing page once and uses its cached response for preview');
+$transportAction->isPost=true;
+$transportAction->input->query['mode']='batch-create';
+$transportAction->input->post=['site_id'=>1,'token'=>$transportReview['token'],'confirm'=>'yes','fingerprint'=>$transportReview['batch']['fingerprint']];
+$transportAction->pages[$transportLast]=str_replace('Original text.','Changed text.',$transportAction->pages[$transportLast]);
+$transportAction->requests=[];
+$fresh=$transportAction->indexAction()->data;
+multimediaCheck(str_contains($fresh['error'],'Preflight changed') && in_array($transportLast,$transportAction->requests,true) && !$transportApi->created,'creation fetches fresh content and rejects a changed fingerprint');
+$transportAction->pages[$transportLast]=str_replace('Changed text.','Original text.',$transportAction->pages[$transportLast]);
+$transportAction->rateLimitedPath='/api/files?item=42&page=1&per_page=50';
+$transportAction->requests=[];
+$limited=$transportAction->indexAction()->data;
+multimediaCheck(str_contains($limited['error'],'HTTP 429') && end($transportAction->requests)===$transportAction->rateLimitedPath && !in_array($transportLast,$transportAction->requests,true) && !$transportApi->created,'creation-stage media 429 stops later page requests and creates nothing');
+$limitedHtml=(new BatchViewRenderer())->render($limited);
+multimediaCheck(str_contains($limitedHtml,'role="alert"') && str_contains($limitedHtml,'120 seconds') && !str_contains($limitedHtml,'Create exhibition pages</button>'),'rate limit and retry guidance are prominent without a creation form');
+$transportAction->requests=[];
+$cooldown=$transportAction->indexAction()->data;
+multimediaCheck(str_contains($cooldown['error'],'HTTP 429') && !$transportAction->requests && !$transportApi->created,'future Retry-After prevents repeat requests in the administrator session');
+$rateLimits=\Laminas\Session\Container::$values['sourceRateLimits'];
+$rateLimits['example.omeka.net']['until']=time()-1;
+\Laminas\Session\Container::$values['sourceRateLimits']=$rateLimits;
+$transportAction->rateLimitedPath=null;
+$transportAction->input->query['mode']='batch';
+$transportAction->isPost=false;
+$afterCooldown=$transportAction->indexAction()->data;
+multimediaCheck(!$afterCooldown['error'] && !$afterCooldown['batch']['blocked'] && $transportAction->requests,'after cooldown a new preflight makes fresh requests');
+$transportAction->rateLimitedPath=$transportPage;
+$transportAction->requests=[];
+$limitedPreflight=$transportAction->indexAction()->data;
+multimediaCheck(str_contains($limitedPreflight['error'],'HTTP 429') && end($transportAction->requests)===$transportPage && !in_array($transportLast,$transportAction->requests,true) && !$transportApi->created,'preflight page 429 stops remaining page requests');
+\Laminas\Session\Container::$values=[];
+
 $batchEmptyController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
 $batchEmptyController->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
 $batchEmptyController->pages['/exhibits/show/synthetic/bibliography']=$emptySourceController->html;

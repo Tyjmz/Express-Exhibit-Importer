@@ -21,11 +21,23 @@ class MediaResolutionException extends \RuntimeException
 
 class RemoteFileOwnershipException extends \RuntimeException {}
 
+class SourceRateLimitException extends \RuntimeException
+{
+    public $retryAt;
+    public function __construct($message,$retryAt=null)
+    {
+        parent::__construct($message);
+        $this->retryAt=$retryAt;
+    }
+}
+
 class IndexController extends AbstractActionController
 {
     private $db;
     private $api;
     private $mediaMetadataCache=[];
+    private $documentCache=[];
+    private static $lastSourceRequestAt=null;
     private $lastMediaResolutions=[];
     private $lastMapResolutions=[];
     private $purifier;
@@ -33,6 +45,7 @@ class IndexController extends AbstractActionController
     public function indexAction()
     {
         $this->mediaMetadataCache=[];
+        $this->documentCache=[];
         $source = trim((string)$this->params()->fromQuery('source', 'https://rnp.omeka.net'));
         $remote = (string)$this->params()->fromQuery('remote_id', '308');
         $mode = $this->params()->fromQuery('mode', '');
@@ -47,6 +60,11 @@ class IndexController extends AbstractActionController
             $session = new \Laminas\Session\Container('express_exhibit_importer');
             if (!$session->token) $session->token = bin2hex(random_bytes(32));
             $token = $session->token;
+            $cooldowns=$session->sourceRateLimits ?? [];
+            if (in_array($mode,['discover','pages','preview','create','batch','batch-create','navigation','navigation-save'],true)
+                && isset($cooldowns[$host]) && $cooldowns[$host]['until']>time()) {
+                throw new SourceRateLimitException($cooldowns[$host]['message'],$cooldowns[$host]['until']);
+            }
             if (in_array($mode,['navigation','navigation-save'],true)) {
                 $path=$this->validExhibit((string)$this->params()->fromQuery('exhibit',''));
                 $save=$mode==='navigation-save';
@@ -122,7 +140,8 @@ class IndexController extends AbstractActionController
                 try {
                     $plan = $this->plan($preview);
                     foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[] = $site;
-                } catch (\Throwable $e) { $notes[] = 'Creation unavailable: '.$e->getMessage(); }
+                } catch (SourceRateLimitException $e) { throw $e; }
+                catch (\Throwable $e) { $notes[] = 'Creation unavailable: '.$e->getMessage(); }
             } elseif ($mode === 'pages') {
                 $path = (string)$this->params()->fromQuery('exhibit','');
                 if (!preg_match('~^/exhibits/show/[a-zA-Z0-9_%.-]+$~D',$path)) throw new \RuntimeException('Invalid exhibit path.');
@@ -131,6 +150,13 @@ class IndexController extends AbstractActionController
                 foreach ($pages as $p=>$label) $exhibits[]=['title'=>$label,'url'=>$source.$p];
                 $notes[]='Page links are candidates in document order; hierarchy and completeness are not yet verified.';
             }
+        } catch (SourceRateLimitException $e) {
+            if (isset($session,$host) && $e->retryAt!==null && $e->retryAt>time()) {
+                $cooldowns=$session->sourceRateLimits ?? [];
+                $cooldowns[$host]=['until'=>$e->retryAt,'message'=>$e->getMessage()];
+                $session->sourceRateLimits=$cooldowns;
+            }
+            $error=$e->getMessage();
         } catch (\Throwable $e) { $error = $e instanceof \Doctrine\DBAL\Exception ? 'Mapping lookup failed. Verify Classic Importer is installed and its tables exist.' : $e->getMessage(); }
         $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','reportedExhibitCount','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved'));
         $view->setTemplate('express-exhibit-importer/admin/index/index'); return $view;
@@ -145,6 +171,7 @@ class IndexController extends AbstractActionController
             try {
                 $resolvedPath=$path;
                 $doc=$fetchDocument ? $fetchDocument($host,$path) : $this->document($host,$path,$resolvedPath);
+            } catch (SourceRateLimitException $e) { throw $e;
             } catch (\Throwable $e) {
                 $networkError=true;
                 $notes[]='Directory request failed for '.$path.': '.$e->getMessage();
@@ -337,6 +364,7 @@ class IndexController extends AbstractActionController
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
                 $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['diagnostic_blocks']=self::diagnosticBlocks($plan['blocks']); $row['media_resolutions']=$plan['media_resolutions']??[]; $row['map_resolutions']=$plan['map_resolutions']??[];
+            } catch (SourceRateLimitException $e) { throw $e;
             } catch (\Throwable $e) {
                 $row['error']=$e->getMessage();
                 $row['media_resolutions']=$this->lastMediaResolutions;
@@ -1094,6 +1122,7 @@ class IndexController extends AbstractActionController
                 if ($attachments) $blocks[]=$this->gridBlock($mediaBlock,12,'1');
                 if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
             }
+            } catch (SourceRateLimitException $e) { throw $e;
             } catch (MediaResolutionException $e) {
                 throw new MediaResolutionException(
                     $this->blockDiagnostic($blockIndex+1,$b,$e->getMessage()),
@@ -1146,6 +1175,7 @@ class IndexController extends AbstractActionController
         }
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
+        } catch (SourceRateLimitException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         } catch (\RuntimeException|\JsonException $e) {
@@ -1213,6 +1243,7 @@ class IndexController extends AbstractActionController
         if (!$localMatches) throw new MediaResolutionException('Missing PDF media: no existing local PDF source exactly matches this embed URL.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
+        } catch (SourceRateLimitException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing PDF media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         } catch (\RuntimeException|\JsonException $e) {
@@ -1297,6 +1328,7 @@ class IndexController extends AbstractActionController
         if (count($mediaMatches)!==1) throw new \RuntimeException('The exact local PDF media could not be verified on its mapped item.');
         try {
             $remoteFiles=$this->remoteFiles($host,$remoteItemId);
+        } catch (SourceRateLimitException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing PDF media: the Classic Files API returned a file associated with a different mapped item.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
         } catch (\RuntimeException|\JsonException $e) {
@@ -1373,7 +1405,7 @@ class IndexController extends AbstractActionController
     }
     protected function fileApiPage($host,$path)
     {
-        $response=self::fetchSource($host,$path);
+        $response=$this->sourceFetch($host,$path);
         $records=json_decode($response['body'],true,512,JSON_THROW_ON_ERROR);
         if (!is_array($records)) throw new \RuntimeException('Classic Files API returned invalid JSON.');
         return $records;
@@ -1954,15 +1986,45 @@ class IndexController extends AbstractActionController
             $seen[$current]=true;
             $ip=$resolve ? $resolve($host) : gethostbyname($host);
             if (!self::publicAddress($ip)) throw new \RuntimeException('Source request rejected: hostname did not resolve to a public IPv4 address.');
+            if (!$request) {
+                $now=hrtime(true);
+                if (self::$lastSourceRequestAt!==null) {
+                    $remaining=200000000-($now-self::$lastSourceRequestAt);
+                    if ($remaining>0) usleep((int)ceil($remaining/1000));
+                }
+                self::$lastSourceRequestAt=hrtime(true);
+            }
             $response=$request ? $request($host,$current,$ip) : self::sourceRequest($host,$current,$ip);
             $status=$response['status'];
             if ($status===200) return ['body'=>$response['body'],'path'=>$current];
+            if ($status===429) throw self::rateLimitException($current,$response['retry_after']??null);
             if (!in_array($status,[301,302,303,307,308],true)) throw new \RuntimeException('Source request failed (HTTP '.$status.').');
             if ($hops>=5) throw new \RuntimeException('Redirect rejected: maximum of five hops exceeded.');
             if (!isset($response['location']) || !is_string($response['location']) || $response['location']==='') throw new \RuntimeException('Redirect rejected: missing or ambiguous Location header.');
             $current=self::redirectPath($host,$response['location'],$current,$scope,$apiItem);
             ++$hops;
         }
+    }
+    private static function rateLimitException($path,$retryAfter): SourceRateLimitException
+    {
+        $now=time(); $retryAt=null; $guidance='Wait before trying again, or contact the source administrator for guidance.';
+        if (is_string($retryAfter) && preg_match('/^[0-9]+$/D',$retryAfter)) {
+            $seconds=ltrim($retryAfter,'0');
+            $seconds=$seconds===''?'0':$seconds;
+            $limit=(string)(PHP_INT_MAX-$now);
+            $retryAt=strlen($seconds)>strlen($limit) || (strlen($seconds)===strlen($limit) && strcmp($seconds,$limit)>0)
+                ? PHP_INT_MAX : $now+(int)$seconds;
+            $guidance=strlen($seconds)>12 ? 'The source requested a very long delay; contact the source administrator before retrying.' : 'Wait at least '.$seconds.' seconds from the response before retrying.';
+            if ($retryAt<=253402300799) $guidance.=' Do not retry before '.gmdate('D, d M Y H:i:s',$retryAt).' GMT.';
+        } elseif (is_string($retryAfter) && preg_match('/^(?:[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT|[A-Z][a-z]+, [0-9]{2}-[A-Z][a-z]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} (?: [0-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4})$/D',$retryAfter)) {
+            $parsed=date_parse($retryAfter);
+            $timestamp=$parsed['warning_count'] || $parsed['error_count'] ? false : strtotime($retryAfter.' UTC');
+            if ($timestamp!==false) {
+                $retryAt=$timestamp;
+                $guidance='Do not retry before '.gmdate('D, d M Y H:i:s',$timestamp).' GMT; if limiting continues, contact the source administrator.';
+            }
+        }
+        return new SourceRateLimitException('Source rate limit (HTTP 429) at '.(parse_url($path,PHP_URL_PATH) ?: '/').'. Further source requests stopped; no pages were created. '.$guidance.' Run a new preflight after waiting.',$retryAt);
     }
     private static function publicAddress($ip)
     {
@@ -2031,23 +2093,28 @@ class IndexController extends AbstractActionController
     }
     private static function sourceRequest($host,$path,$ip)
     {
-        $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $headerBytes=0; $headersTooLarge=false;
+        $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $retryAfter=null; $responseStatus=0; $headerBytes=0; $headersTooLarge=false;
         curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.6',
-            CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$headerBytes,&$headersTooLarge) {
+            CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$retryAfter,&$responseStatus,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
-                if (preg_match('~^HTTP/\\S+\\s+\\d{3}~i',$header)) $location=null;
+                if (preg_match('~^HTTP/\\S+\\s+(\\d{3})~i',$header,$match)) { $location=null; $retryAfter=null; $responseStatus=(int)$match[1]; }
                 elseif (stripos($header,'Location:')===0) $location=$location===null ? trim(substr($header,9)) : false;
+                elseif (stripos($header,'Retry-After:')===0) $retryAfter=$retryAfter===null ? trim(substr($header,12)) : false;
                 return strlen($header);
             },
-            CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body) { if(strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
+            CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body,&$responseStatus) { if ($responseStatus===429 || strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
         $ok=curl_exec($ch); $status=curl_getinfo($ch,CURLINFO_RESPONSE_CODE); $err=curl_error($ch); curl_close($ch);
+        if ($status===429 && !$ok) return ['status'=>$status,'body'=>'','location'=>null,'retry_after'=>$headersTooLarge ? null : $retryAfter];
         if (!$ok) throw new \RuntimeException('Source request failed (HTTP '.$status.'): '.($headersTooLarge?'response headers exceed size limit':$err));
-        return ['status'=>$status,'body'=>$body,'location'=>$location];
+        return ['status'=>$status,'body'=>$body,'location'=>$location,'retry_after'=>$retryAfter];
     }
+    protected function sourceFetch($host,$path) { return self::fetchSource($host,$path); }
     protected function document($host,$path,&$resolvedPath=null)
     {
-        $response=self::fetchSource($host,$path);
+        $key=$host.':'.$path;
+        if (!array_key_exists($key,$this->documentCache)) $this->documentCache=[$key=>$this->sourceFetch($host,$path)];
+        $response=$this->documentCache[$key];
         $resolvedPath=$response['path'];
         $doc=new \DOMDocument(); $doc->loadHTML($response['body'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING); return $doc;
     }
