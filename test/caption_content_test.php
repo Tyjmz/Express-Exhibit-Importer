@@ -62,6 +62,12 @@ function captionPage($content) {
 function imageAnchor($id=42) {
     return '<a href="/items/show/'.$id.'"><img src="/files/image.jpg" alt="Synthetic"></a>';
 }
+function captionEmptyDestination($fixture) {
+    $html=str_replace('<li id="note-1">','<li>',$fixture);
+    $html=preg_replace('~</div>\R</body></html>~','<div class="exhibit-block layout-text"><a id="note-1"></a></div></div>'."\n".'</body></html>',$html,1,$count);
+    captionCheck($count===1,'empty destination fixture insertion point exists');
+    return $html;
+}
 
 $fixture=file_get_contents(__DIR__.'/fixtures/caption-rich-content.html');
 [$controller,$preview]=captionPreview($fixture);
@@ -83,12 +89,16 @@ $otherPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($
 $otherPlan=captionPlan($controller,$otherPreview);
 captionCheck(!str_contains($otherPlan['blocks'][1]['o:attachment'][0]['o:caption'],'#'.$fragment[1]),'different source pages receive distinct fragment namespaces');
 captionCheck(count($plan['media_resolutions'])===5 && array_column($plan['media_resolutions'],'media_id')===[501,501,501,501,501],'media resolution still runs per occurrence');
-$emptyDestination=str_replace('<li id="note-1">','<li>',$fixture);
-$emptyDestination=str_replace('</div>'."\n".'</body></html>','<div class="exhibit-block layout-text"><a id="note-1"></a></div></div>'."\n".'</body></html>',$emptyDestination);
+$emptyDestination=captionEmptyDestination($fixture);
 [$controller,$preview]=captionPreview($emptyDestination);
 $emptyPlan=captionPlan($controller,$preview);
 $emptyTexts=array_values(array_filter($emptyPlan['blocks'],fn($block)=>$block['o:layout']==='html'));
 captionCheck(str_contains(end($emptyTexts)['o:data']['html'],'id="'.$fragment[1].'"'),'standalone empty fragment destinations are retained');
+$crlfFixture=str_replace("\n","\r\n",str_replace("\r\n","\n",$fixture));
+[$crlfController,$crlfPreview]=captionPreview(captionEmptyDestination($crlfFixture));
+$crlfPlan=captionPlan($crlfController,$crlfPreview);
+$crlfTexts=array_values(array_filter($crlfPlan['blocks'],fn($block)=>$block['o:layout']==='html'));
+captionCheck(str_contains(end($crlfTexts)['o:data']['html'],'id="'.$fragment[1].'"'),'standalone empty fragment destinations are retained with CRLF fixture line endings');
 
 $unsafe=captionPage(imageAnchor().'<div class="slide-meta"><div class="exhibit-item-caption"><p onclick="evil()">Text <a href="javascript:alert(1)">bad</a> <strong style="color:red">safe</strong><script>alert(1)</script><iframe src="https://evil.example"></iframe></p></div></div>');
 [$controller,$preview]=captionPreview($unsafe);

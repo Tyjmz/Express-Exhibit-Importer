@@ -2,6 +2,7 @@
 
 ## 0.0.9.6 (experimental)
 
+- Fix the caption test fixture transformation to preserve its standalone footnote destination with either LF or CRLF line endings; production purification and footnote handling are unchanged.
 - Do not require image/media resolution for text-bearing `layout-file-text` or `layout-gallery` blocks whose attachment containers are empty. Omit completely empty blocks with explicit block-specific diagnostics; pages without substantive content remain blocked unless the separately approved empty-source exception applies.
 - Distinguish a structurally empty `exhibit-blocks` source container from unsupported content or extraction loss. Permit a title-only page only with separate required administrator approval, in both single-page and batch creation; otherwise empty pages remain blocked.
 - Add block-specific preflight failures that report the source block number, layout classes, detected attachment types, and reason while retaining media-resolution status and candidate IDs.
