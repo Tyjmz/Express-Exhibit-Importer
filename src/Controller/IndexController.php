@@ -336,7 +336,7 @@ class IndexController extends AbstractActionController
                 $requiresEmptyPageReview=$requiresEmptyPageReview || !empty($plan['requires_empty_page_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
-                $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['media_resolutions']=$plan['media_resolutions']??[]; $row['map_resolutions']=$plan['map_resolutions']??[];
+                $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['diagnostic_blocks']=self::diagnosticBlocks($plan['blocks']); $row['media_resolutions']=$plan['media_resolutions']??[]; $row['map_resolutions']=$plan['map_resolutions']??[];
             } catch (\Throwable $e) {
                 $row['error']=$e->getMessage();
                 $row['media_resolutions']=$this->lastMediaResolutions;
@@ -1442,6 +1442,18 @@ class IndexController extends AbstractActionController
         $result='';
         foreach ($root->childNodes as $child) $result.=$doc->saveHTML($child);
         return $result;
+    }
+    private static function diagnosticBlocks(array $blocks): array
+    {
+        foreach ($blocks as &$block) {
+            if (($block['o:layout']??null)==='html') $block['diagnostic_html']=self::diagnosticHtml((string)($block['o:data']['html']??''));
+            foreach ($block['o:attachment']??[] as &$attachment) {
+                $attachment['diagnostic_caption']=self::diagnosticHtml((string)($attachment['o:caption']??''));
+            }
+            unset($attachment);
+        }
+        unset($block);
+        return $blocks;
     }
     private static function urlWithoutSignedQuery($url)
     {

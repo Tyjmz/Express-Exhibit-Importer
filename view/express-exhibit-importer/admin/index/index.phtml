@@ -96,9 +96,9 @@
 <?php endforeach; ?>
 <?php foreach ($row['map_resolutions']??[] as $resolution): ?><p>Map location — original item <?= $e($resolution['remote_item_id']) ?> → verified local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$resolution['local_item_id'],'action'=>'show'])) ?>"><?= $e($resolution['local_item_id']) ?></a>: <?= $e($resolution['title']) ?> (<?= $e($resolution['latitude']) ?>, <?= $e($resolution['longitude']) ?>)</p><?php endforeach; ?>
 <?php if (!$row['error']): ?>
-<?php foreach ($row['plan']['blocks'] as $b): ?>
-<?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['o:data']['html']) ?></pre><?php endif; ?>
-<?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['o:caption']) ?></p><?php endforeach; ?>
+<?php foreach ($row['diagnostic_blocks']??$row['plan']['blocks'] as $b): ?>
+<?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['diagnostic_html']??$b['o:data']['html']) ?></pre><?php endif; ?>
+<?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['diagnostic_caption']??$a['o:caption']) ?></p><?php endforeach; ?>
 <?php endforeach; ?>
 <?php endif; ?>
 </section>
