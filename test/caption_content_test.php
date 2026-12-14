@@ -78,6 +78,10 @@ captionCheck(str_contains($texts[1]['o:data']['html'],'<ul><li>List item</li></u
 captionCheck(str_contains($texts[1]['o:data']['html'],'Additional container narrative.') && !str_contains($texts[1]['o:data']['html'],'Fifth caption'),'container narrative is retained without duplicating captions');
 preg_match('~href="#([^"]+)"~',$first,$fragment);
 captionCheck(isset($fragment[1]) && str_contains($texts[0]['o:data']['html'],'id="'.$fragment[1].'"'),'footnote reference targets the preserved destination in another block');
+captionCheck(preg_match('~^eei-[a-f0-9]{24}-[a-f0-9]{32}$~D',$fragment[1])===1,'fragment IDs use a safe page-specific normalized namespace');
+$otherPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($controller,'example.omeka.net','/exhibits/show/synthetic/other','https://example.omeka.net');
+$otherPlan=captionPlan($controller,$otherPreview);
+captionCheck(!str_contains($otherPlan['blocks'][1]['o:attachment'][0]['o:caption'],'#'.$fragment[1]),'different source pages receive distinct fragment namespaces');
 captionCheck(count($plan['media_resolutions'])===5 && array_column($plan['media_resolutions'],'media_id')===[501,501,501,501,501],'media resolution still runs per occurrence');
 $emptyDestination=str_replace('<li id="note-1">','<li>',$fixture);
 $emptyDestination=str_replace('</div>'."\n".'</body></html>','<div class="exhibit-block layout-text"><a id="note-1"></a></div></div>'."\n".'</body></html>',$emptyDestination);
@@ -113,12 +117,34 @@ $stripIds=new class {
     public function purify($html) { return preg_replace('~ id="[^"]*"~','',$html); }
 };
 [$controller,$preview]=captionPreview($fixture,$stripIds);
-captionFailure(fn()=>captionPlan($controller,$preview),'purification removes footnote destinations');
+$fallback=captionPlan($controller,$preview);
+$fallbackMedia=array_values(array_filter($fallback['blocks'],fn($block)=>$block['o:layout']==='media'));
+$fallbackText=array_values(array_filter($fallback['blocks'],fn($block)=>$block['o:layout']==='html'));
+captionCheck(str_contains($fallbackMedia[0]['o:attachment'][0]['o:caption'],'href="https://example.omeka.net/exhibits/show/synthetic/page#note-1"') && str_contains($fallbackMedia[0]['o:attachment'][0]['o:caption'],'reference on original page'),'purifier-stripped destination uses a clearly labeled original-page link');
+captionCheck(str_contains($fallbackText[0]['o:data']['html'],'Footnote with <strong>emphasis</strong>') && !str_contains($fallbackText[0]['o:data']['html'],'id="eei-'),'reference content remains locally without a broken destination');
+captionCheck(str_contains(implode(' ',$fallback['warnings']),'links point to the original page instead'),'fallback limitation is reported');
 $stripLinks=new class {
     public function purify($html) { return preg_replace('~ href="#[^"]*"~','',$html); }
 };
 [$controller,$preview]=captionPreview($fixture,$stripLinks);
-captionFailure(fn()=>captionPlan($controller,$preview),'purification removes footnote links');
+captionCheck(str_contains(captionPlan($controller,$preview)['blocks'][1]['o:attachment'][0]['o:caption'],'reference on original page'),'removed internal links also trigger the original-page fallback');
+$stripAllLinks=new class {
+    public function purify($html) { return preg_replace('~ href="[^"]*"~','',$html); }
+};
+[$controller,$preview]=captionPreview($fixture,$stripAllLinks);
+captionFailure(fn()=>captionPlan($controller,$preview),'removes reference fallback links');
+$stripReferenceText=new class {
+    public function purify($html) { return str_replace('Footnote with','',preg_replace('~ id="[^"]*"~','',$html)); }
+};
+[$controller,$preview]=captionPreview($fixture,$stripReferenceText);
+captionFailure(fn()=>captionPlan($controller,$preview),'removes reference content');
+$stripReferenceOnly=new class {
+    public function purify($html) { return str_replace('Footnote with','',$html); }
+};
+[$controller,$preview]=captionPreview($fixture,$stripReferenceOnly);
+captionFailure(fn()=>captionPlan($controller,$preview),'removes reference content');
+[$controller,$preview]=captionPreview($emptyDestination,$stripIds);
+captionFailure(fn()=>captionPlan($controller,$preview),'destination is empty');
 $preserve=new class {
     public function purify($html) { return $html; }
 };
@@ -132,5 +158,34 @@ captionCheck(in_array('Omeka HTML purification may alter formatting; review the 
 
 $duplicate=str_replace('<li id="note-1">','<li id="note-1"><span id="note-1"></span>',$fixture);
 captionFailure(fn()=>captionPreview($duplicate),'duplicate fragment destination');
+$missing=str_replace('id="note-1"','id="different"',$fixture);
+captionFailure(fn()=>captionPreview($missing),'destination is missing');
+$unsafeId=str_replace(['#note-1','id="note-1"'],['#note%20one','id="note one"'],$fixture);
+captionFailure(fn()=>captionPreview($unsafeId),'unsafe identifier');
+$malformedId=str_replace('#note-1','#note%xx',$fixture);
+captionFailure(fn()=>captionPreview($malformedId),'unsafe identifier');
+$numericId=str_replace(['#note-1','id="note-1"'],['#0','id="0"'],$fixture);
+[$numericController,$numericPreview]=captionPreview($numericId,$stripIds);
+$numericPlan=captionPlan($numericController,$numericPreview);
+captionCheck(str_contains($numericPlan['blocks'][1]['o:attachment'][0]['o:caption'],'/page#0"'),'numeric zero source IDs retain their reference fallback');
+$sharedDestination=str_replace('<li id="note-1">','<li><a id="note-1" name="note-2"></a><a href="#note-2">See</a>',$fixture);
+captionFailure(fn()=>captionPreview($sharedDestination),'Multiple fragment identifiers share one source destination');
+$duplicateBlocks=[
+    ['o:layout'=>'html','o:data'=>['html'=>'<p id="'.$fragment[1].'">First</p>']],
+    ['o:layout'=>'html','o:data'=>['html'=>'<p id="'.$fragment[1].'">Second</p>']],
+];
+$collisionWarnings=[];
+$checkHtml=new ReflectionMethod(IndexController::class,'checkPreservedHtml');
+captionFailure(fn()=>$checkHtml->invokeArgs($controller,[&$duplicateBlocks,&$collisionWarnings,$preview['text_context']]),'Duplicate normalized fragment destination');
+$emptyThenText=str_replace('<li id="note-1">','<li>',$fixture);
+$emptyThenText=str_replace('Separate exhibition narrative.','<a id="note-1"></a>Adjacent reference text.',$emptyThenText);
+[$controller,$preview]=captionPreview($emptyThenText,$stripIds);
+captionCheck(count(captionPlan($controller,$preview)['blocks'])>1,'empty anchor followed by reference text is preserved through fallback');
+$duplicatedNarrative=str_replace('Separate exhibition narrative.','First attribution',$fixture);
+[$controller,$preview]=captionPreview($duplicatedNarrative,$stripIds);
+$plan=captionPlan($controller,$preview);
+$media=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='media'));
+$texts=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='html'));
+captionCheck(str_contains($media[0]['o:attachment'][0]['o:caption'],'First attribution') && str_contains($texts[0]['o:data']['html'],'First attribution'),'matching source caption and narrative are both retained');
 echo "Caption and rich content tests passed\n";
 }

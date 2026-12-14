@@ -71,6 +71,7 @@ class IndexController extends AbstractActionController
                     $batch=$this->batchPlan($host,$path,$source,$siteId);
                     if ($mode==='batch-create') {
                         if ($batch['blocked'] || !hash_equals($batch['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Preflight blocked or changed. Review again.');
+                        if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed before creating pages.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
                             $p=$row['plan'];
@@ -86,6 +87,7 @@ class IndexController extends AbstractActionController
                 $path = (string)$this->params()->fromQuery('page','');
                 $preview = $this->preview($host,$this->validPage($path),$source);
                 $plan = $this->plan($preview);
+                if ($plan['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed before creating the page.');
                 if (!hash_equals($plan['fingerprint'], (string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Source or mapping changed. Preview again.');
                 $site = $this->api->read('sites',(int)$this->params()->fromPost('site_id'))->getContent();
                 if ($site->isPublic()) throw new \RuntimeException('Only private destination sites are allowed in this prototype.');
@@ -290,12 +292,13 @@ class IndexController extends AbstractActionController
         $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
         $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
         if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Batch requires up to 12 discovered pages, including at least one content page.');
-        $rows=[]; $blocked=false; $slugs=[];
+        $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false;
         foreach (array_keys($paths) as $p) {
-            $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'local_item_id'=>null,'media_resolutions'=>[]];
+            $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'local_item_id'=>null,'media_resolutions'=>[],'embeds'=>[]];
             $this->lastMediaResolutions=[];
             try {
                 $preview=$this->preview($host,$p===$path?$this->validExhibit($p):$this->validPage($p),$source); $row['title']=$preview['title'];
+                $row['embeds']=$preview['embeds'];
                 if (rtrim(parse_url($preview['resolved_url'],PHP_URL_PATH),'/')!==$p) throw new \RuntimeException('Page redirects to another candidate path; review the source before importing.');
                 if ($p===$path) {
                     $xp=new \DOMXPath($doc); $root=$xp->query('//*[@id="content"]')->item(0);
@@ -305,10 +308,18 @@ class IndexController extends AbstractActionController
                         if ($xp->query('ancestor::nav',$n)->length) continue;
                         $html.=$this->safeText($n);
                     }
+                    $landingHasText=trim(strip_tags($html))!=='';
+                    $landingEmbeds=$preview['embeds'];
+                    foreach ($landingEmbeds as $embed) $html.=$this->embedFallbackHtml($embed);
                     if (!trim(strip_tags($html))) throw new \RuntimeException('Landing narrative not found.');
                     $grid=['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
                     $plan=['layout_data'=>$grid,'blocks'=>[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12),$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$html]],12)],'warnings'=>['Landing preview extracts paragraphs only; check credits and other content.']];
+                    $plan['requires_embed_review']=(bool)$landingEmbeds;
+                    foreach ($landingEmbeds as $embed) $plan['warnings'][]=$embed['valid']?'External TimelineJS content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.':'Unsupported external embed detected; its interactive content was not imported.';
+                    if ($landingEmbeds) $plan['warnings'][]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
+                    if (!$landingHasText && $landingEmbeds && !count(array_filter($landingEmbeds,fn($embed)=>$embed['valid']))) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
                 } else $plan=$this->plan($preview);
+                $requiresEmbedReview=$requiresEmbedReview || !empty($plan['requires_embed_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
                 $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['media_resolutions']=$plan['media_resolutions']??[];
@@ -324,7 +335,7 @@ class IndexController extends AbstractActionController
             }
             $rows[]=$row;
         }
-        return ['rows'=>$rows,'blocked'=>$blocked,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows],JSON_THROW_ON_ERROR))];
+        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows],JSON_THROW_ON_ERROR))];
     }
     private function exhibitionPages($doc,$host,$path,$resolvedPath,$includeRoot)
     {
@@ -353,17 +364,21 @@ class IndexController extends AbstractActionController
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
         $context=$this->textContext($root,$source.$resolvedPath);
-        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50,'text_context'=>$context];
+        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $node) {
-            $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[]];
+            $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[]];
             $b['truncated']=strlen($doc->saveHTML($node))>100000;
-            $html=$doc->saveHTML($node);
-            $html=preg_replace_callback('~(\bsrc\s*=\s*)(["\'])(.*?)\2~is',function($m) {
-                $url=html_entity_decode($m[3],ENT_QUOTES|ENT_HTML5,'UTF-8');
-                return $m[1].$m[2].htmlspecialchars(self::urlWithoutQuery($url),ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').$m[2];
-            },$html);
-            $b['html']=substr($html,0,100000);
+            foreach ($xp->query('.//iframe',$node) as $iframe) {
+                $embed=self::describeEmbed($iframe);
+                $b['embeds'][]=$embed;
+            }
+            $previewDoc=new \DOMDocument();
+            $previewRoot=$previewDoc->appendChild($previewDoc->createElement('div'));
+            $previewNode=$previewDoc->importNode($node,true);
+            $previewRoot->appendChild($previewNode);
+            foreach ((new \DOMXPath($previewDoc))->query('.//img[@src]',$previewNode) as $img) $img->setAttribute('src',self::urlWithoutQuery($img->getAttribute('src')));
+            $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
             $b['text']=trim($node->textContent);
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
@@ -395,7 +410,134 @@ class IndexController extends AbstractActionController
             unset($matches);
             $result['blocks'][]=$b;
         }
+        foreach ($xp->query('.//iframe',$root) as $iframe) {
+            $embed=self::describeEmbed($iframe);
+            $result['embeds'][]=$embed;
+            if ($blocks->length) {
+                $insideBlock=false;
+                for ($ancestor=$iframe->parentNode; $ancestor instanceof \DOMElement && $ancestor!==$root; $ancestor=$ancestor->parentNode) {
+                    if (preg_match('~(?:^|\s)exhibit-block(?:\s|$)~',$ancestor->getAttribute('class'))) { $insideBlock=true; break; }
+                }
+                if (!$insideBlock) $result['standalone_embeds'][]=$embed;
+            }
+        }
         return $result;
+    }
+    public static function validateEmbedUrl($url)
+    {
+        $result=['supported'=>false,'valid'=>false,'provider'=>'Unsupported external embed','reason'=>'Provider is not approved.','url'=>null];
+        if (!is_string($url) || $url==='' || strlen($url)>4096 || preg_match('~[\x00-\x20\x7f\\\\]~',$url) || preg_match('~%(?![0-9a-fA-F]{2})~',$url)) {
+            $result['reason']='Embed URL is malformed or unsafe.';
+            return $result;
+        }
+        $parts=parse_url($url);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])) {
+            $result['reason']='Only credential-free HTTPS embed URLs without ports or fragments are accepted.';
+            return $result;
+        }
+        $provider=self::embedProviderRegistry()[strtolower($parts['host']??'')]??null;
+        if (!$provider) return $result;
+        $result['provider']=$provider['name'];
+        $result['reason']=$provider['name'].' URL does not use the approved embed path or configuration.';
+        if (($parts['path']??'')!==$provider['path']) {
+            $result['reason']=$provider['name'].' URL does not use the approved embed path.';
+            return $result;
+        }
+        $allowed=array_fill_keys(array_keys($provider['parameters']),true);
+        $values=[];
+        foreach (explode('&',$parts['query']??'') as $pair) {
+            if ($pair==='' || !str_contains($pair,'=')) return $result;
+            [$key,$value]=explode('=',$pair,2);
+            $key=rawurldecode($key); $value=rawurldecode(str_replace('+','%20',$value));
+            if (preg_match('~(?:^|_)(?:signature|sig|token|key|auth|access_token|expires|credential|policy)(?:$|_)|^x-amz-~i',$key)) {
+                $result['reason']='Temporary signing credentials are not accepted.';
+                return $result;
+            }
+            if (!isset($allowed[$key]) || array_key_exists($key,$values) || preg_match('~[\x00-\x20\x7f]~',$value)) {
+                $result['reason']='An unapproved or duplicate configuration parameter was found.';
+                return $result;
+            }
+            $values[$key]=$value;
+        }
+        foreach ($provider['required'] as $required) if (!isset($values[$required])) return $result;
+        foreach ($values as $key=>$value) {
+            $valid=match ($provider['parameters'][$key]) {
+                'timeline_source'=>self::validTimelineSource($value),
+                'token'=>preg_match('~^[A-Za-z0-9_-]{1,64}$~D',$value)===1,
+                'language'=>preg_match('~^[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?$~D',$value)===1,
+                'zoom'=>ctype_digit($value) && (int)$value>=1 && (int)$value<=10,
+                'height'=>ctype_digit($value) && (int)$value>=100 && (int)$value<=1200,
+                default=>false,
+            };
+            if (!$valid) return $result;
+        }
+        $result['supported']=true;
+        $result['valid']=true;
+        $result['reason']='Validated TimelineJS configuration; migration will use an accessible link fallback.';
+        $result['url']=$url;
+        return $result;
+    }
+    private static function validTimelineSource($source)
+    {
+        if (preg_match('~^[A-Za-z0-9_-]{10,200}$~D',$source)) return true;
+        if (strlen($source)>2048 || preg_match('~[\x00-\x20\x7f\\\\]~',$source) || preg_match('~%(?![0-9a-fA-F]{2})~',$source)) return false;
+        $parts=parse_url($source);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || strtolower($parts['host']??'')!=='docs.google.com'
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
+            || !preg_match('~^/spreadsheets/d/[A-Za-z0-9_-]{10,200}/(?:pubhtml|edit)?$~D',$parts['path']??'')) return false;
+        $allowed=['gid'=>'~^[0-9]{1,12}$~D','single'=>'~^true$~D','output'=>'~^html$~D','usp'=>'~^sharing$~D'];
+        $seen=[];
+        if (($parts['query']??'')!=='') {
+            foreach (explode('&',$parts['query']) as $pair) {
+                if ($pair==='' || !str_contains($pair,'=')) return false;
+                [$key,$value]=explode('=',$pair,2);
+                if (!isset($allowed[$key]) || isset($seen[$key]) || !preg_match($allowed[$key],$value)) return false;
+                $seen[$key]=true;
+            }
+        }
+        return true;
+    }
+    private static function embedProviderRegistry()
+    {
+        return [
+            'cdn.knightlab.com'=>[
+                'name'=>'Knight Lab TimelineJS',
+                'path'=>'/libs/timeline3/latest/embed/index.html',
+                'required'=>['source'],
+                'parameters'=>[
+                    'source'=>'timeline_source',
+                    'font'=>'token',
+                    'lang'=>'language',
+                    'initial_zoom'=>'zoom',
+                    'height'=>'height',
+                ],
+            ],
+        ];
+    }
+    private static function describeEmbed(\DOMElement $iframe)
+    {
+        $result=self::validateEmbedUrl($iframe->getAttribute('src'));
+        $title=trim(preg_replace('~[\x00-\x1f\x7f]+~',' ',strip_tags($iframe->getAttribute('title'))));
+        $result['title']=$title!==''?substr($title,0,160):($result['provider']==='Knight Lab TimelineJS'?'TimelineJS interactive timeline':'External interactive content');
+        return $result;
+    }
+    private function iframeFallback(\DOMElement $iframe)
+    {
+        $fallbackDoc=new \DOMDocument();
+        $fallbackDoc->loadHTML('<?xml encoding="UTF-8">'.$this->embedFallbackHtml(self::describeEmbed($iframe)),LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        $paragraph=$fallbackDoc->getElementsByTagName('p')->item(0);
+        return $iframe->ownerDocument->importNode($paragraph,true);
+    }
+    private function embedFallbackHtml(array $embed)
+    {
+        $provider=htmlspecialchars($embed['provider'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+        if ($embed['valid']) {
+            $url=htmlspecialchars($embed['url'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+            $title=htmlspecialchars($embed['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+            return '<p>'.$provider.' interactive content is not embedded in this Omeka S page. <a href="'.$url.'">Open '.$title.'</a></p>';
+        }
+        $reason=htmlspecialchars($embed['reason'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+        return '<p>External embedded content was not imported: '.$reason.' Review the original page.</p>';
     }
     private function validExhibit($path)
     {
@@ -415,7 +557,7 @@ class IndexController extends AbstractActionController
         if (!preg_match('~^[a-z0-9][a-z0-9-]*\.omeka\.net$~D',$host)) throw new \RuntimeException('Invalid source host for media resolution.');
         if ($preview['truncated'] || $preview['selector'] !== '//*[@id="exhibit-blocks"]' || !$preview['title']) throw new \RuntimeException('Unsupported or incomplete content container.');
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
-        $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[];
+        $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[]; $substantiveContent=false;
         $context=$preview['text_context']??['ids'=>[],'base'=>$preview['resolved_url']];
         foreach ($preview['blocks'] as $b) {
             if ($b['truncated'] || !preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) throw new \RuntimeException('Unsupported layout or truncated block.');
@@ -437,16 +579,42 @@ class IndexController extends AbstractActionController
             $mediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>$layout[1]==='layout-gallery'?'thumbnail':'','thumbnail_type'=>$layout[1]==='layout-gallery'?'square':'large','show_title_option'=>'no_title'],'o:attachment'=>$attachments];
             $doc=new \DOMDocument(); $doc->loadHTML('<?xml encoding="UTF-8">'.$b['html'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
             $xp=new \DOMXPath($doc);
+            $relocatedFallbacks=[]; $validEmbed=false;
+            foreach (iterator_to_array($xp->query('//iframe')) as $iframe) {
+                $relocate=false;
+                for ($ancestor=$iframe->parentNode; $ancestor instanceof \DOMElement; $ancestor=$ancestor->parentNode) {
+                    if (preg_match('~(?:^|\s)(?:exhibit-items|gallery)(?:\s|$)~',$ancestor->getAttribute('class'))
+                        || in_array(strtolower($ancestor->tagName),['nav','form','object','embed','script','style','svg'],true)) {
+                        $relocate=true;
+                        break;
+                    }
+                }
+                if ($relocate) {
+                    $validEmbed=$validEmbed || self::describeEmbed($iframe)['valid'];
+                    $relocatedFallbacks[]=$this->iframeFallback($iframe);
+                    $iframe->parentNode->replaceChild($doc->createComment('embed fallback relocated'),$iframe);
+                }
+            }
             foreach (iterator_to_array($xp->query('//a[@href][.//img] | //*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]')) as $n) {
                 if ($n->nodeName==='a' && trim($n->textContent)!=='') $warnings[]='Text inside an image link was removed; review the source.';
                 if ($n->parentNode) $n->parentNode->removeChild($n);
             }
             $body=$doc->getElementsByTagName('body')->item(0);
+            $sourceHtml=''; $sourceWarnings=[];
+            foreach ($body->childNodes as $n) $sourceHtml.=$this->safeText($n,$context,$sourceWarnings);
+            $sourceHasText=trim(strip_tags($sourceHtml))!=='';
+            foreach (iterator_to_array($xp->query('//iframe')) as $iframe) {
+                $embed=self::describeEmbed($iframe);
+                $validEmbed=$validEmbed || $embed['valid'];
+                $iframe->parentNode->replaceChild($this->iframeFallback($iframe),$iframe);
+            }
+            foreach ($relocatedFallbacks as $fallback) $body->appendChild($fallback);
             $html='';
             // Rebuild only safe text formatting; no remote attributes or executable HTML.
             $warnings=array_merge($warnings,$b['format_warnings']??[]);
             foreach ($body->childNodes as $n) $html.=$this->safeText($n,$context,$warnings);
             $hasText=trim(strip_tags($html))!=='' || str_contains($html,' id="eei-');
+            $substantiveContent=$substantiveContent || $sourceHasText || (bool)$attachments || $validEmbed;
             $textBlock=['o:layout'=>'html','o:data'=>['html'=>$html]];
             $settings=implode(' ',$b['settings']);
             if ($layout[1]==='layout-file-text' && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
@@ -465,11 +633,29 @@ class IndexController extends AbstractActionController
                 if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
             }
         }
-        $this->checkPreservedHtml($blocks,$warnings);
+        foreach ($preview['standalone_embeds']??[] as $embed) {
+            $fallback='<p>'.htmlspecialchars($embed['provider'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' interactive content was not part of a recognized source block. ';
+            if ($embed['valid']) {
+                $fallback.='<a href="'.htmlspecialchars($embed['url'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'">'.htmlspecialchars('Open '.$embed['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</a>';
+                $substantiveContent=true;
+            } else {
+                $fallback.='Unsupported embedded content was not imported; review the original page.';
+            }
+            $blocks[]=$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$fallback.'</p>']],12,'1');
+            $warnings[]=$embed['valid']?'External TimelineJS content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.':'Unsupported external embed detected; its interactive content was not imported.';
+        }
+        if (!$substantiveContent) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
+        foreach ($preview['embeds']??[] as $embed) {
+            if ($embed['valid']) $warnings[]='External TimelineJS content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.';
+            else $warnings[]='Unsupported external embed detected; its interactive content was not imported.';
+        }
+        $requiresEmbedReview=!empty($preview['embeds']);
+        if ($requiresEmbedReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
+        $this->checkPreservedHtml($blocks,$warnings,$context);
         $warnings=array_values(array_unique($warnings));
         $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
         $slug=substr($slug,0,100);
-        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$warnings],JSON_THROW_ON_ERROR))];
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'requires_embed_review'=>$requiresEmbedReview,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$warnings,$requiresEmbedReview],JSON_THROW_ON_ERROR))];
     }
     private function resolveMedia($host,$remoteItemId,$imageUrl,$item)
     {
@@ -681,17 +867,32 @@ class IndexController extends AbstractActionController
     {
         $xp=new \DOMXPath($root->ownerDocument); $references=[]; $destinations=[];
         foreach ($xp->query('.//a[starts-with(@href,"#")]',$root) as $link) {
-            $id=rawurldecode(substr($link->getAttribute('href'),1));
-            if ($id!=='') $references[$id]=true;
+            $fragment=substr($link->getAttribute('href'),1);
+            if ($fragment==='') continue;
+            if (preg_match('~%(?![0-9a-fA-F]{2})~',$fragment)) throw new \RuntimeException('A fragment reference has an unsafe identifier.');
+            $id=rawurldecode($fragment);
+            if (!preg_match('~^[A-Za-z0-9_:.-]{1,128}$~D',$id)) throw new \RuntimeException('A fragment reference has an unsafe identifier.');
+            $references[$id]=true;
         }
         foreach ($xp->query('.//*[@id or (self::a and @name)]',$root) as $node) {
-            $id=$node->getAttribute('id') ?: $node->getAttribute('name');
-            if (isset($references[$id])) $destinations[$id]=($destinations[$id]??0)+1;
+            $ids=array_unique([$node->getAttribute('id'),$node->nodeName==='a'?$node->getAttribute('name'):'']);
+            $referenced=0;
+            foreach ($ids as $id) {
+                if ($id!=='' && isset($references[$id])) {
+                    $destinations[$id]=($destinations[$id]??0)+1;
+                    ++$referenced;
+                }
+            }
+            if ($referenced>1) throw new \RuntimeException('Multiple fragment identifiers share one source destination; review the source.');
         }
-        $ids=[]; $prefix='eei-'.substr(hash('sha256',$base),0,12).'-';
+        $ids=[]; $generated=[]; $prefix='eei-'.substr(hash('sha256',$base),0,24).'-';
         foreach ($references as $id=>$_) {
             if (($destinations[$id]??0)>1) throw new \RuntimeException('Ambiguous duplicate fragment destination in source content.');
-            if (($destinations[$id]??0)===1 && preg_match('~^[A-Za-z0-9_:.-]{1,128}$~D',$id)) $ids[$id]=$prefix.$id;
+            if (($destinations[$id]??0)!==1) throw new \RuntimeException('A footnote destination is missing from the source content.');
+            $normalized=$prefix.substr(hash('sha256',$id),0,32);
+            if (isset($generated[$normalized])) throw new \RuntimeException('Normalized fragment identifier collision.');
+            $generated[$normalized]=true;
+            $ids[$id]=$normalized;
         }
         return ['base'=>$base,'ids'=>$ids];
     }
@@ -705,7 +906,8 @@ class IndexController extends AbstractActionController
             return '';
         }
         $inner=''; foreach ($n->childNodes as $child) $inner.=$this->safeText($child,$context,$warnings);
-        $id=$n->getAttribute('id') ?: ($tag==='a' ? $n->getAttribute('name') : '');
+        $id=$n->getAttribute('id');
+        if (!isset($context['ids'][$id]) && $tag==='a') $id=$n->getAttribute('name');
         $idAttr=isset($context['ids'][$id]) ? ' id="'.htmlspecialchars($context['ids'][$id],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"' : '';
         foreach ($n->attributes as $attr) {
             $name=strtolower($attr->name);
@@ -752,39 +954,93 @@ class IndexController extends AbstractActionController
         if (isset($parts['fragment'])) $url.='#'.$parts['fragment'];
         return filter_var($url,FILTER_VALIDATE_URL) ? $url : null;
     }
-    private function checkPreservedHtml(array $blocks,array &$warnings): void
+    private function checkPreservedHtml(array &$blocks,array &$warnings,array $context): void
     {
         $html=[];
-        foreach ($blocks as $block) {
-            if ($block['o:layout']==='html') $html[]=$block['o:data']['html'];
-            foreach ($block['o:attachment']??[] as $attachment) $html[]=$attachment['o:caption'];
+        foreach ($blocks as &$block) {
+            if ($block['o:layout']==='html') $html[]=&$block['o:data']['html'];
+            if (isset($block['o:attachment'])) foreach ($block['o:attachment'] as &$attachment) $html[]=&$attachment['o:caption'];
+            unset($attachment);
         }
-        $references=[]; $destinations=[];
-        foreach ($html as $part) {
+        unset($block);
+        $references=[]; $destinations=[]; $destinationHasContent=[]; $fallback=false;
+        foreach ($html as $index=>$part) {
             $doc=new \DOMDocument();
             $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$part.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
             $xp=new \DOMXPath($doc);
             foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $a) $references[substr($a->getAttribute('href'),1)]=true;
-            foreach ($xp->query('//*[@id]') as $node) $destinations[$node->getAttribute('id')]=true;
+            foreach ($xp->query('//*[@id]') as $node) {
+                $id=$node->getAttribute('id');
+                if (isset($destinations[$id])) throw new \RuntimeException('Duplicate normalized fragment destination in preserved content.');
+                $destinations[$id]=$index;
+                $content=trim($node->textContent);
+                if ($content==='') {
+                    for ($sibling=$node->nextSibling; $sibling; $sibling=$sibling->nextSibling) {
+                        if (trim($sibling->textContent)!=='') { $content=trim($sibling->textContent); break; }
+                    }
+                }
+                $destinationHasContent[$id]=$content!=='';
+            }
             if ($this->purifier) {
                 $purified=$this->purifier->purify($part);
                 $after=new \DOMDocument();
                 $after->loadHTML('<?xml encoding="UTF-8"><div>'.$purified.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
                 $afterXp=new \DOMXPath($after);
+                if ($xp->query('//*[@id] | //a[starts-with(@href,"#eei-")]')->length) {
+                    $beforeText=trim(preg_replace('~\s+~u',' ',$doc->getElementsByTagName('div')->item(0)->textContent));
+                    $afterText=trim(preg_replace('~\s+~u',' ',$after->getElementsByTagName('div')->item(0)->textContent));
+                    if ($beforeText!==$afterText) throw new \RuntimeException('Omeka HTML purification removes reference content; import blocked.');
+                }
                 foreach ($xp->query('//*[@id]') as $node) {
                     $id=$node->getAttribute('id'); $found=false;
                     foreach ($afterXp->query('//*[@id]') as $retained) if ($retained->getAttribute('id')===$id) $found=true;
-                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote destinations; configure it to preserve safe IDs before importing.');
+                    if (!$found) $fallback=true;
                 }
                 foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $node) {
                     $href=$node->getAttribute('href'); $found=false;
                     foreach ($afterXp->query('//a[@href]') as $retained) if ($retained->getAttribute('href')===$href) $found=true;
-                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote links; review its configuration before importing.');
+                    if (!$found) $fallback=true;
                 }
                 if ($doc->saveHTML($doc->getElementsByTagName('div')->item(0))!==$after->saveHTML($after->getElementsByTagName('div')->item(0))) $warnings[]='Omeka HTML purification may alter formatting; review the destination page.';
             }
         }
         foreach ($references as $id=>$_) if (!isset($destinations[$id])) throw new \RuntimeException('A footnote destination is outside the preserved content; review the source.');
+        if (!$fallback) return;
+        $originalIds=array_flip($context['ids']??[]);
+        foreach ($references as $id=>$_) {
+            if (!isset($originalIds[$id])) throw new \RuntimeException('A normalized fragment identifier has no source destination.');
+            if (!$destinationHasContent[$id]) throw new \RuntimeException('Footnote reference content cannot be preserved safely when its destination is empty.');
+        }
+        foreach ($html as &$part) {
+            $doc=new \DOMDocument();
+            $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$part.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $xp=new \DOMXPath($doc);
+            foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $a) {
+                $id=substr($a->getAttribute('href'),1);
+                if (!isset($originalIds[$id])) throw new \RuntimeException('A normalized fragment identifier has no source destination.');
+                $a->setAttribute('href',$context['base'].'#'.rawurlencode($originalIds[$id]));
+                $a->appendChild($doc->createTextNode(' (reference on original page)'));
+            }
+            foreach ($xp->query('//*[@id]') as $node) $node->removeAttribute('id');
+            $root=$doc->getElementsByTagName('div')->item(0);
+            $part='';
+            foreach ($root->childNodes as $child) $part.=$doc->saveHTML($child);
+            $before=trim(preg_replace('~\s+~u',' ',html_entity_decode(strip_tags($part),ENT_QUOTES|ENT_HTML5,'UTF-8')));
+            $purified=$this->purifier->purify($part);
+            $purified=$this->purifier->purify($purified);
+            $after=trim(preg_replace('~\s+~u',' ',html_entity_decode(strip_tags($purified),ENT_QUOTES|ENT_HTML5,'UTF-8')));
+            if ($before!==$after) throw new \RuntimeException('Omeka HTML purification removes reference content; import blocked.');
+            $afterDoc=new \DOMDocument();
+            $afterDoc->loadHTML('<?xml encoding="UTF-8"><div>'.$purified.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $afterXp=new \DOMXPath($afterDoc);
+            foreach ($xp->query('//a[contains(@href,"#")]') as $link) {
+                $href=$link->getAttribute('href'); $found=false;
+                foreach ($afterXp->query('//a[@href]') as $retained) if ($retained->getAttribute('href')===$href) $found=true;
+                if (!$found) throw new \RuntimeException('Omeka HTML purification removes reference fallback links; import blocked.');
+            }
+        }
+        unset($part);
+        $warnings[]='Omeka HTML purification removes internal footnote anchors. Reference text is retained; links point to the original page instead. Review references and accessibility.';
     }
     private function itemId($href,$host)
     {
@@ -898,7 +1154,7 @@ class IndexController extends AbstractActionController
     private static function sourceRequest($host,$path,$ip)
     {
         $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.2',
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.4',
             CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
