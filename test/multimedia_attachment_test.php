@@ -1,6 +1,17 @@
 <?php
 namespace Laminas\Mvc\Controller { class AbstractActionController {} }
-namespace Laminas\View\Model { class ViewModel {} }
+namespace Laminas\View\Model { class ViewModel {
+    public $data;
+    public function __construct($data) { $this->data=$data; }
+    public function setTemplate($template) {}
+} }
+namespace Laminas\Session { class Container {
+    public static $values=[];
+    public function __construct($name) {}
+    public function __get($key) { return self::$values[$key]??null; }
+    public function __set($key,$value) { self::$values[$key]=$value; }
+    public function __unset($key) { unset(self::$values[$key]); }
+} }
 namespace {
 require_once __DIR__.'/../src/Controller/IndexController.php';
 
@@ -23,6 +34,7 @@ class MultimediaDatabase {
     public $pdfMappings=[];
     public $itemMappings=null;
     public $queries=[];
+    public $conflict=false;
     public function fetchAllAssociative($sql,$params) {
         $this->queries[]=[$sql,$params];
         if (str_contains($sql,'FROM media m')) return $this->localPdfCandidates;
@@ -30,7 +42,7 @@ class MultimediaDatabase {
         if (str_contains($sql,'remote_type = ?')) return $this->itemMappings ?? [['item_id'=>700]];
         return [['item_id'=>700]];
     }
-    public function fetchOne($sql,$params) { return false; }
+    public function fetchOne($sql,$params) { return $this->conflict ? 42 : false; }
 }
 class MultimediaMedia {
     private $id;
@@ -92,6 +104,50 @@ class MultimediaBatchController extends MultimediaController {
         $doc=new DOMDocument();
         $doc->loadHTML('<?xml encoding="UTF-8">'.$this->pages[$path],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
         return $doc;
+    }
+}
+class BatchActionParams {
+    public $query=[];
+    public $post=[];
+    public function fromQuery($key,$default=null) { return $this->query[$key]??$default; }
+    public function fromPost($key,$default=null) { return $this->post[$key]??$default; }
+}
+class BatchActionController extends MultimediaBatchController {
+    public $input;
+    public $isPost=false;
+    public function params() { return $this->input; }
+    public function getRequest() { return new class($this->isPost) {
+        private $post;
+        public function __construct($post) { $this->post=$post; }
+        public function isPost() { return $this->post; }
+    }; }
+}
+class BatchActionApi extends MultimediaApi {
+    public $created=[];
+    public function search($type) { return new MultimediaResponse([$this->site()]); }
+    public function read($type,$id) {
+        if ($type==='sites') return new MultimediaResponse($this->site());
+        return parent::read($type,$id);
+    }
+    public function create($type,$data) {
+        $this->created[]=$data;
+        return new MultimediaResponse(new class { public function id() { return 100; } });
+    }
+    private function site() { return new class {
+        public function isPublic() { return false; }
+        public function id() { return 1; }
+        public function title() { return 'Private site'; }
+    }; }
+}
+class BatchViewRenderer {
+    public function escapeHtml($value) { return htmlspecialchars((string)$value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8'); }
+    public function url($route,$params=[]) { return '/admin'; }
+    public function pageTitle($title) { return $this->escapeHtml($title); }
+    public function render($data) {
+        extract($data);
+        ob_start();
+        include __DIR__.'/../view/express-exhibit-importer/admin/index/index.phtml';
+        return ob_get_clean();
     }
 }
 function multimediaController(array $localMedia,array $records=[]) {
@@ -442,6 +498,85 @@ $diagnosticBatchPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))-
 $signedBatchRow=$diagnosticBatchPlan['rows'][1];
 multimediaCheck(!str_contains(json_encode(array_map(fn($block)=>[$block['diagnostic_html']??null,array_map(fn($attachment)=>$attachment['diagnostic_caption']??null,$block['o:attachment']??[])],$signedBatchRow['diagnostic_blocks'])),'synthetic-secret'),'batch diagnostics redact signed query strings');
 multimediaCheck(str_contains(json_encode($signedBatchRow['plan']['blocks']),'synthetic-secret'),'planned page links retain their source query');
+$captionBlocks=[['o:layout'=>'media','o:attachment'=>[['o:item'=>['o:id'=>700],'o:media'=>['o:id'=>1],'o:caption'=>'<a href="https://assets.example.invalid/file?signature=synthetic-secret">Caption</a>']]]];
+$captionDiagnostics=(new ReflectionMethod(IndexController::class,'diagnosticBlocks'))->invoke(null,$captionBlocks);
+multimediaCheck(isset($captionDiagnostics[0]['o:attachment'][0]['diagnostic_caption']) && !str_contains($captionDiagnostics[0]['o:attachment'][0]['diagnostic_caption'],'synthetic-secret'),'batch attachment captions have redacted diagnostic copies');
+multimediaCheck(str_contains($captionDiagnostics[0]['o:attachment'][0]['o:caption'],'synthetic-secret'),'diagnostic caption redaction preserves planned content');
+$volatileBatch=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$volatileBatch->pages['/exhibits/show/synthetic']=$diagnosticBatch->pages['/exhibits/show/synthetic'];
+$volatileBatch->pages['/exhibits/show/synthetic/signed']='<h1>Signed page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Preserved narrative.</p><iframe title="Unsupported content" src="https://unsupported.example.invalid/embed?width=200&amp;signature=first"></iframe></div></div>';
+$runVolatile=fn($site=1)=>(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($volatileBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',$site);
+$firstVolatile=$runVolatile();
+$volatileBatch->pages['/exhibits/show/synthetic/signed']=str_replace('signature=first','signature=second',$volatileBatch->pages['/exhibits/show/synthetic/signed']);
+$secondVolatile=$runVolatile();
+multimediaCheck(!$firstVolatile['blocked'] && !$secondVolatile['blocked'] && $firstVolatile['requires_embed_review'] && $firstVolatile['fingerprint']===$secondVolatile['fingerprint'],'unsupported embed signing rotation does not alter the batch fingerprint or review requirement');
+$volatileBatch->pages['/exhibits/show/synthetic/signed']=str_replace('width=200','width=201',$volatileBatch->pages['/exhibits/show/synthetic/signed']);
+multimediaCheck($runVolatile()['fingerprint']!==$firstVolatile['fingerprint'],'non-signature embed changes still change the fingerprint');
+multimediaCheck($runVolatile(2)['fingerprint']!==$runVolatile()['fingerprint'],'destination site changes still change the fingerprint');
+$volatileBatch->pages['/exhibits/show/synthetic/signed']=str_replace('signature=second','token=one&amp;signature=second',$volatileBatch->pages['/exhibits/show/synthetic/signed']);
+$tokenFingerprint=$runVolatile()['fingerprint'];
+$volatileBatch->pages['/exhibits/show/synthetic/signed']=str_replace('token=one','token=two',$volatileBatch->pages['/exhibits/show/synthetic/signed']);
+multimediaCheck($runVolatile()['fingerprint']!==$tokenFingerprint,'unrecognized query parameters remain fingerprinted even on a signed unsupported embed');
+$signedLinkBefore=$diagnosticBatchPlan['fingerprint'];
+$diagnosticBatch->pages['/exhibits/show/synthetic/signed']=str_replace('synthetic-secret','different-secret',$diagnosticBatch->pages['/exhibits/show/synthetic/signed']);
+$signedLinkAfter=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($diagnosticBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck($signedLinkBefore!==$signedLinkAfter['fingerprint'],'changes to a persisted signed hyperlink still require a fresh review');
+$captionPreviewController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$captionPreviewController->html='<h1>Caption</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items"><div class="exhibit-item"><a href="/items/show/42"><img src="/files/example.jpg" alt="Example"></a><div class="exhibit-item-caption"><a href="https://assets.example.invalid/file?signature=synthetic-secret">Caption</a></div></div></div></div></div>';
+$captionPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($captionPreviewController,'example.omeka.net','/exhibits/show/synthetic/caption','https://example.omeka.net');
+$previewCaption=$captionPreview['blocks'][0]['attachments'][0];
+multimediaCheck(str_contains($previewCaption['caption'],'synthetic-secret') && !str_contains($previewCaption['diagnostic_caption'],'synthetic-secret'),'single-page preview has a redacted diagnostic caption while retaining source content');
+[$captionMediaController,$captionItem]=multimediaController([[1,'example.jpg','image/jpeg']]);
+$captionBatch=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi($captionItem));
+$captionBatch->pages['/exhibits/show/synthetic']=$diagnosticBatch->pages['/exhibits/show/synthetic'];
+$captionBatch->pages['/exhibits/show/synthetic/signed']=$captionPreviewController->html;
+$captionBatchPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($captionBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$captionBatchPlan['blocked'] && str_contains(json_encode($captionBatchPlan['rows'][1]['plan']['blocks']),'synthetic-secret'),'caption source links remain in the planned batch');
+$captionBatch->pages['/exhibits/show/synthetic/signed']=str_replace('/files/example.jpg','/files/example.jpg?signature=first',$captionBatch->pages['/exhibits/show/synthetic/signed']);
+$galleryFirst=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($captionBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+$captionBatch->pages['/exhibits/show/synthetic/signed']=str_replace('signature=first','signature=second',$captionBatch->pages['/exhibits/show/synthetic/signed']);
+$gallerySecond=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($captionBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$galleryFirst['blocked'] && $galleryFirst['fingerprint']===$gallerySecond['fingerprint'],'rotating thumbnail signatures do not change a successfully resolved batch plan');
+[, $otherCaptionItem]=multimediaController([[2,'example.jpg','image/jpeg']]);
+$captionBatchOther=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi($otherCaptionItem));
+$captionBatchOther->pages=$captionBatch->pages;
+$changedMedia=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($captionBatchOther,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$changedMedia['blocked'] && $changedMedia['fingerprint']!==$gallerySecond['fingerprint'],'changing the selected local media still changes the batch fingerprint');
+$actionDb=new MultimediaDatabase();
+$actionApi=new BatchActionApi(new MultimediaItem(700));
+$action=new BatchActionController($actionDb,$actionApi);
+$action->pages=$volatileBatch->pages;
+$action->input=new BatchActionParams();
+$action->input->query=['source'=>'https://example.omeka.net','exhibit'=>'/exhibits/show/synthetic','mode'=>'batch','site_id'=>1];
+$review=$action->indexAction()->data;
+multimediaCheck(!$review['error'] && $review['batch']['requires_embed_review'],'initial batch preflight requests embed approval');
+$previewView=$review;
+$previewView['mode']='preview';
+$previewView['preview']=$captionPreview;
+$previewView['plan']=null;
+multimediaCheck(!str_contains((new BatchViewRenderer())->render($previewView),'synthetic-secret'),'rendered single-page diagnostics do not expose caption URL queries');
+$batchView=$review;
+$batchView['batch']=$captionBatchPlan;
+multimediaCheck(!str_contains((new BatchViewRenderer())->render($batchView),'synthetic-secret'),'rendered batch diagnostics do not expose caption URL queries');
+$action->isPost=true;
+$action->input->query['mode']='batch-create';
+$action->input->post=['site_id'=>1,'token'=>$review['token'],'confirm'=>'yes','fingerprint'=>$review['batch']['fingerprint']];
+$missingApproval=$action->indexAction()->data;
+multimediaCheck(str_contains($missingApproval['error'],'explicitly approve') && !$actionApi->created,'creation still requires explicit embed approval');
+$action->input->post['review_embeds']='yes';
+$action->input->post['fingerprint']=str_repeat('0',64);
+$changed=$action->indexAction()->data;
+multimediaCheck(str_contains($changed['error'],'Preflight changed') && !$actionApi->created,'a changed fingerprint prevents creation with a distinct error');
+$action->input->post['fingerprint']=$review['batch']['fingerprint'];
+$actionDb->conflict=true;
+$blocked=$action->indexAction()->data;
+multimediaCheck(str_contains($blocked['error'],'now blocked') && str_contains($blocked['batch']['rows'][0]['error'],'Destination slug already exists') && !$actionApi->created,'a newly conflicting slug blocks creation without overwriting existing pages');
+$blockedHtml=(new BatchViewRenderer())->render($blocked);
+multimediaCheck(str_contains($blockedHtml,'Destination slug already exists') && !str_contains($blockedHtml,'Create exhibition pages</button>'),'creation-stage blocked reasons are displayed without another creation form');
+$actionDb->conflict=false;
+$action->pages['/exhibits/show/synthetic/signed']=str_replace('signature=second','signature=third',$action->pages['/exhibits/show/synthetic/signed']);
+$createdAction=$action->indexAction()->data;
+multimediaCheck(!$createdAction['error'] && count($actionApi->created)===2 && count($createdAction['batchCreated'])===2,'a reviewed batch can be created after unsupported embed signing rotates');
 $batchEmptyController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
 $batchEmptyController->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
 $batchEmptyController->pages['/exhibits/show/synthetic/bibliography']=$emptySourceController->html;

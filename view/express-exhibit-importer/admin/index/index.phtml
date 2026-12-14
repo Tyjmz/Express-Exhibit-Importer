@@ -37,7 +37,7 @@
 <?php if (!empty($b['map_locations'])): ?><h4>Interactive map locations (source order)</h4><ol><?php foreach ($b['map_locations'] as $location): ?><li><?= $e($location['title']) ?> — <?= $e($location['lat']) ?>, <?= $e($location['lng']) ?> — original item <?= $e($location['item_id']) ?></li><?php endforeach; ?></ol><?php endif; ?>
 <h4>Media attachments (<?= count($b['attachments']) ?>)</h4>
 <?php foreach ($b['attachments'] as $attachment): ?>
-<p><?= $e(strtoupper($attachment['type'] ?? 'image')) ?> — Original item: <?= $e($attachment['id'] ?? 'Not detected') ?> — Caption: <?= $e($attachment['caption'] === null ? '(not uniquely associated)' : ($attachment['caption'] === '' ? '(no caption)' : $attachment['caption'])) ?><?php if (($attachment['type'] ?? 'image') === 'image'): ?> — Image class: <?= $e($attachment['class'] ?: '(none)') ?> — Alt: <?= $e($attachment['alt'] === null ? '(missing)' : ($attachment['alt'] === '' ? '(empty)' : $attachment['alt'])) ?><?php endif; ?><br>Source path: <?= $e($attachment['path']) ?></p>
+<p><?= $e(strtoupper($attachment['type'] ?? 'image')) ?> — Original item: <?= $e($attachment['id'] ?? 'Not detected') ?> — Caption: <?= $e($attachment['caption'] === null ? '(not uniquely associated)' : ($attachment['caption'] === '' ? '(no caption)' : $attachment['diagnostic_caption'])) ?><?php if (($attachment['type'] ?? 'image') === 'image'): ?> — Image class: <?= $e($attachment['class'] ?: '(none)') ?> — Alt: <?= $e($attachment['alt'] === null ? '(missing)' : ($attachment['alt'] === '' ? '(empty)' : $attachment['alt'])) ?><?php endif; ?><br>Source path: <?= $e($attachment['path']) ?></p>
 <?php endforeach; ?>
 <?php foreach ($b['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>
 <p>Item link matches identify candidate parent items; exact local media selection is shown in preflight diagnostics.</p>
@@ -70,7 +70,7 @@
 </form><?php else: ?><p>No private destination sites found.</p><?php endif; ?>
 <?php endif; ?>
 
-<?php if ($mode==='batch' && !$error): ?>
+<?php if (($mode==='batch' && !$error) || ($mode==='batch-create' && $error && $batch)): ?>
 <h2>Exhibition preflight</h2>
 <form method="get" action="<?= $e($action) ?>">
 <?php foreach (['source'=>$source,'mode'=>'batch','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
@@ -96,14 +96,14 @@
 <?php endforeach; ?>
 <?php foreach ($row['map_resolutions']??[] as $resolution): ?><p>Map location — original item <?= $e($resolution['remote_item_id']) ?> → verified local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$resolution['local_item_id'],'action'=>'show'])) ?>"><?= $e($resolution['local_item_id']) ?></a>: <?= $e($resolution['title']) ?> (<?= $e($resolution['latitude']) ?>, <?= $e($resolution['longitude']) ?>)</p><?php endforeach; ?>
 <?php if (!$row['error']): ?>
-<?php foreach ($row['diagnostic_blocks']??$row['plan']['blocks'] as $b): ?>
-<?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['diagnostic_html']??$b['o:data']['html']) ?></pre><?php endif; ?>
-<?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['diagnostic_caption']??$a['o:caption']) ?></p><?php endforeach; ?>
+<?php foreach ($row['diagnostic_blocks'] as $b): ?>
+<?php if ($b['o:layout']==='html'): ?><pre style="white-space:pre-wrap"><?= $e($b['diagnostic_html']) ?></pre><?php endif; ?>
+<?php foreach ($b['o:attachment']??[] as $a): ?><p>Local item <?= $e($a['o:item']['o:id']) ?>; media <?= $e($a['o:media']['o:id']) ?>; caption <?= $e($a['diagnostic_caption']) ?></p><?php endforeach; ?>
 <?php endforeach; ?>
 <?php endif; ?>
 </section>
 <?php endforeach; ?>
-<?php if (!$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed and interactive map location-list fallback and approve their accessible representations; no iframe or interactive map will be embedded.</label><?php endif; ?><?php if ($batch['requires_empty_page_review']): ?><label><input type="checkbox" name="allow_empty_pages" value="yes" required> I explicitly approve title-only pages only where preflight verified an empty source exhibit-blocks container.</label><?php endif; ?><button>Create exhibition pages</button></form><?php else: ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
+<?php if ($mode==='batch' && !$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed and interactive map location-list fallback and approve their accessible representations; no iframe or interactive map will be embedded.</label><?php endif; ?><?php if ($batch['requires_empty_page_review']): ?><label><input type="checkbox" name="allow_empty_pages" value="yes" required> I explicitly approve title-only pages only where preflight verified an empty source exhibit-blocks container.</label><?php endif; ?><button>Create exhibition pages</button></form><?php elseif ($batch['blocked']): ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
 <?php if ($mode==='batch-create'): ?><h2>Batch creation results</h2><p><?= count($batchCreated) ?> pages created. Navigation unchanged. If an error occurred, inspect these pages before retrying.</p><ul><?php foreach ($batchCreated as $r): ?><li><?= $e($r['title']) ?> — page ID <?= $e($r['id']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 
 <?php if ($mode==='navigation' && !$error): ?>
