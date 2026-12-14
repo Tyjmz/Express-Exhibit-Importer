@@ -451,6 +451,7 @@ class IndexController extends AbstractActionController
                 }
             }
             $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
+            $b['diagnostic_html']=self::diagnosticHtml($b['html']);
             $b['text']=trim($isMapBlock?$previewNode->textContent:$node->textContent);
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
@@ -494,11 +495,11 @@ class IndexController extends AbstractActionController
                 }
             }
             foreach ($xp->query('.//img',$node) as $img) {
-                $b['images'][]=['src'=>self::urlWithoutSignedQuery($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
+                $b['images'][]=['src'=>self::diagnosticUrl($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
             }
             foreach ($xp->query('.//a[@href]',$node) as $a) {
                 $href=$a->getAttribute('href');
-                $b['links'][]=['href'=>$href,'label'=>trim($a->textContent)];
+                $b['links'][]=['href'=>self::diagnosticUrl($href),'label'=>trim($a->textContent)];
                 if ($id=$this->itemId($href,$host)) $b['items'][$id]=[];
             }
             foreach ($b['items'] as $id=>&$matches) {
@@ -1411,6 +1412,36 @@ class IndexController extends AbstractActionController
         if (isset($parts['host'])) $result.='//'.$parts['host'].(isset($parts['port'])?':'.$parts['port']:'');
         elseif (isset($parts['scheme'])) $result.='//';
         return $result.($parts['path']??'');
+    }
+    private static function diagnosticUrl($url)
+    {
+        if (!is_string($url) || $url==='') return '';
+        $parts=parse_url($url);
+        if ($parts===false || isset($parts['user']) || isset($parts['pass'])) return '[URL redacted]';
+        $result='';
+        if (isset($parts['scheme'])) $result.=$parts['scheme'].':';
+        if (isset($parts['host'])) $result.='//'.$parts['host'].(isset($parts['port'])?':'.$parts['port']:'');
+        elseif (isset($parts['scheme'])) $result.='//';
+        return $result.($parts['path']??'');
+    }
+    private static function diagnosticHtml($html)
+    {
+        $doc=new \DOMDocument();
+        $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$html.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        $xp=new \DOMXPath($doc);
+        $urlAttributes=['href','src','action','formaction','poster','cite','data','longdesc','xlink:href','background'];
+        foreach ($xp->query('//*') as $node) {
+            foreach ($urlAttributes as $attribute) {
+                if ($node->hasAttribute($attribute)) $node->setAttribute($attribute,self::diagnosticUrl($node->getAttribute($attribute)));
+            }
+            if ($node->hasAttribute('srcset')) $node->removeAttribute('srcset');
+            if ($node->hasAttribute('style') && preg_match('~url\s*\(~i',$node->getAttribute('style'))) $node->removeAttribute('style');
+        }
+        $root=$xp->query('//body/div')->item(0);
+        if (!$root) return '';
+        $result='';
+        foreach ($root->childNodes as $child) $result.=$doc->saveHTML($child);
+        return $result;
     }
     private static function urlWithoutSignedQuery($url)
     {
