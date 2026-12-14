@@ -436,6 +436,22 @@ $batchEmptyController->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit<
 $batchEmptyController->pages['/exhibits/show/synthetic/bibliography']=$emptySourceController->html;
 $batchEmptyPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchEmptyController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
 multimediaCheck(!$batchEmptyPlan['blocked'] && $batchEmptyPlan['requires_empty_page_review'] && $batchEmptyPlan['rows'][1]['plan']['requires_empty_page_review'],'batch preflight preserves a genuinely empty child page but requires separate administrator approval');
+$chromeController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$chromeController->html=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks-chrome.html');
+$chromePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($chromeController,'example.omeka.net','/exhibits/show/synthetic/bibliography','https://example.omeka.net');
+$chromePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($chromeController,$chromePreview);
+multimediaCheck($chromePreview['empty_source'] && $chromePlan['requires_empty_page_review'] && count($chromePlan['blocks'])===1,'empty container surrounded by standard Exhibit Builder chrome is a genuine empty page requiring approval');
+$batchChrome=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$batchChrome->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
+$batchChrome->pages['/exhibits/show/synthetic/bibliography']=$chromeController->html;
+$batchChromePlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchChrome,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchChromePlan['blocked'] && $batchChromePlan['requires_empty_page_review'],'batch preflight accepts chrome-wrapped empty page with separate approval');
+foreach (['<p>Unextracted narrative</p>','<iframe src="https://archive.org/embed/x"></iframe>','<script src="https://cdn.knightlab.com/libs/timeline3/embed.js"></script>','<h2>Other heading</h2>'] as $leak) {
+    $leaky=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+    $leaky->html=str_replace('<div id="exhibit-page-navigation">',$leak.'<div id="exhibit-page-navigation">',$chromeController->html);
+    $leakyPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($leaky,'example.omeka.net','/exhibits/show/synthetic/leaky','https://example.omeka.net');
+    multimediaCheck(!$leakyPreview['empty_source'],'chrome allowance does not hide real content: '.$leak);
+}
 $mapLayout=$videoOnly;
 $mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-unknown-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
 $mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapLayout,'example.omeka.net','/exhibits/show/synthetic/map','https://example.omeka.net');
