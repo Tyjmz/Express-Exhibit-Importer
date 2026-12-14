@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.9.6 (experimental)
+
+- Do not require image/media resolution for text-bearing `layout-file-text` or `layout-gallery` blocks whose attachment containers are empty; pages without substantive content remain blocked.
+- Add block-specific preflight failures that report the source block number, layout classes, detected attachment types, and reason while retaining media-resolution status and candidate IDs.
+- Keep unsupported source layouts, including map-related interactive content, blocked for explicit administrator review rather than guessing at conversion or dropping source content.
+- Add regression coverage for text-only and empty attachment containers, empty-page rejection, and block/layout/type diagnostics on unsupported interactive layouts.
+- Omeka S Test Center verification remains outstanding. The runtime report identifies five blocked exhibitions, but representative source HTML for their failing blocks is needed before implementing any map-specific or exhibit-specific conversion.
+
 ## 0.0.9.5 (experimental)
 
 - Resolve approved PdfEmbed viewers with historical PDF URLs in their titles using an exact local source and source-specific item mapping, only when one owned Classic file confirms both the historical `original_filename` and current viewer `file_urls.original` identities. Reject contradictory or ambiguous matches without fetching PDF URLs.

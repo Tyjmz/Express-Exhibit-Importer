@@ -371,8 +371,9 @@ class IndexController extends AbstractActionController
         $context=$this->textContext($root,$source.$resolvedPath);
         $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
-        foreach (array_slice($nodes,0,50) as $node) {
+        foreach (array_slice($nodes,0,50) as $blockIndex=>$node) {
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
+            $b['block_number']=$blockIndex+1;
             $b['truncated']=strlen($doc->saveHTML($node))>100000;
             $previewDoc=new \DOMDocument();
             $previewRoot=$previewDoc->appendChild($previewDoc->createElement('div'));
@@ -831,8 +832,12 @@ class IndexController extends AbstractActionController
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
         $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[]; $substantiveContent=false;
         $context=$preview['text_context']??['ids'=>[],'base'=>$preview['resolved_url']];
-        foreach ($preview['blocks'] as $b) {
-            if ($b['truncated'] || !preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) throw new \RuntimeException('Unsupported layout or truncated block.');
+        foreach ($preview['blocks'] as $blockIndex=>$b) {
+            try {
+            if ($b['truncated']) throw new \RuntimeException('Source block exceeds the supported size limit.');
+            if (!preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) {
+                throw new \RuntimeException('Unsupported source layout; inspect this block and preserve any interactive content manually before importing.');
+            }
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
             foreach ($b['embeds']??[] as $embed) {
                 if (!empty($embed['pdf_candidate'])) {
@@ -841,8 +846,9 @@ class IndexController extends AbstractActionController
             }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
             $supportedExternalMedia=array_filter($b['embeds']??[],fn($embed)=>$embed['valid']);
-            if (count($b['images'])!==count($imageAttachments)) throw new \RuntimeException('Unresolved image attachment.');
-            if (!$b['attachments'] && !$supportedExternalMedia && $layout[1]!=='layout-text') throw new \RuntimeException('Unresolved image or multimedia attachment.');
+            if (count($b['images'])!==count($imageAttachments)) {
+                throw new \RuntimeException('Image attachment count mismatch: detected '.count($b['images']).' image element(s), but extracted '.count($imageAttachments).' image attachment(s).');
+            }
             $attachments=[];
             foreach ($b['attachments'] as $a) {
                 if ($a['caption']===null) throw new \RuntimeException('Ambiguous caption for '.$a['type'].' attachment'.($a['id']!==null?' on original item '.$a['id']:'').'.');
@@ -939,6 +945,17 @@ class IndexController extends AbstractActionController
             } else {
                 if ($attachments) $blocks[]=$this->gridBlock($mediaBlock,12,'1');
                 if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
+            }
+            } catch (MediaResolutionException $e) {
+                throw new MediaResolutionException(
+                    $this->blockDiagnostic($blockIndex+1,$b,$e->getMessage()),
+                    $e->status,
+                    $e->localItemId,
+                    $e->candidateMediaIds,
+                    $e->mediaType
+                );
+            } catch (\Throwable $e) {
+                throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$b,$e->getMessage()),0,$e);
             }
         }
         foreach ($preview['standalone_embeds']??[] as $embed) {
@@ -1300,6 +1317,20 @@ class IndexController extends AbstractActionController
         $block['o:layout_data']=['grid_column_position'=>$position,'grid_column_span'=>(string)$span];
         return $block;
     }
+    private function blockDiagnostic(int $blockNumber,array $block,string $reason): string
+    {
+        $types=[];
+        foreach ($block['attachments']??[] as $attachment) $types[]=(string)($attachment['type']??'image');
+        foreach ($block['embeds']??[] as $embed) {
+            $type=(string)($embed['type']??'external embed');
+            $types[]=$type==='unsupported'?'unsupported external embed':$type.' embed';
+        }
+        foreach ($block['unsupported_media']??[] as $media) $types[]=(string)($media['type']??'unsupported media');
+        if (!empty($block['images'])) $types[]='image';
+        $types=array_values(array_unique($types));
+        $layout=trim((string)($block['layout']??'')) ?: '(no layout class)';
+        return 'Block '.$blockNumber.' (layout "'.$layout.'"; attachment types: '.($types?implode(', ',$types):'none detected').'): '.$reason;
+    }
     private function attachmentCaptions(\DOMXPath $xp,\DOMNode $block,array $anchors): array
     {
         $query='descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]';
@@ -1640,7 +1671,7 @@ class IndexController extends AbstractActionController
     private static function sourceRequest($host,$path,$ip)
     {
         $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.5',
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.6',
             CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
