@@ -21,11 +21,13 @@ function multimediaFailure($callback,$status,$message) {
 class MultimediaDatabase {
     public $localPdfCandidates=[];
     public $pdfMappings=[];
+    public $itemMappings=null;
     public $queries=[];
     public function fetchAllAssociative($sql,$params) {
         $this->queries[]=[$sql,$params];
         if (str_contains($sql,'FROM media m')) return $this->localPdfCandidates;
         if (str_contains($sql,'r.item_id = ?')) return $this->pdfMappings;
+        if (str_contains($sql,'remote_type = ?')) return $this->itemMappings ?? [['item_id'=>700]];
         return [['item_id'=>700]];
     }
     public function fetchOne($sql,$params) { return false; }
@@ -60,6 +62,11 @@ class MultimediaApi {
     public function read($type,$id) {
         if ($type!=='items' || (int)$id!==700) throw new RuntimeException('Unexpected local item lookup.');
         return new MultimediaResponse($this->item);
+    }
+}
+class MismatchedMapApi {
+    public function read($type,$id) {
+        return new MultimediaResponse(new MultimediaItem(701));
     }
 }
 class MultimediaController extends IndexController {
@@ -375,6 +382,170 @@ $orderedPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($orde
 $orderedHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$orderedPlan['blocks']));
 multimediaCheck(strpos($orderedHtml,'synthetic-first-video')<strpos($orderedHtml,'synthetic-second-video'),'multiple external video fallbacks retain source order');
 multimediaCheck(strpos($orderedHtml,'First video caption.')<strpos($orderedHtml,'Second video caption.'),'individual video captions retain source order');
+
+$attachmentless=$videoOnly;
+$attachmentless->html='<h1>Text-only attachment layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div><p>Text-only narrative is preserved.</p></div></div>';
+$attachmentlessPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($attachmentless,'example.omeka.net','/exhibits/show/synthetic/text-only','https://example.omeka.net');
+$attachmentlessPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($attachmentless,$attachmentlessPreview);
+$attachmentlessHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$attachmentlessPlan['blocks']));
+multimediaCheck(str_contains($attachmentlessHtml,'Text-only narrative is preserved.') && !array_filter($attachmentlessPlan['blocks'],fn($block)=>$block['o:layout']==='media'),'text-bearing file-text blocks with empty attachment containers preserve narrative without media resolution');
+$emptyGallery=$videoOnly;
+$emptyGallery->html='<h1>Text-only gallery layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery"><div class="exhibit-items gallery"></div><p>Gallery narrative is preserved.</p></div></div>';
+$emptyGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyGallery,'example.omeka.net','/exhibits/show/synthetic/empty-gallery','https://example.omeka.net');
+$emptyGalleryPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyGallery,$emptyGalleryPreview);
+multimediaCheck(str_contains(implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$emptyGalleryPlan['blocks'])),'Gallery narrative is preserved.'),'empty gallery attachment containers do not require media');
+$emptyTrailingBlock=$videoOnly;
+$emptyTrailingBlock->html='<h1>Mixed blocks</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><p>Substantive narrative remains.</p></div><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"></div></div></div>';
+$emptyTrailingPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyTrailingBlock,'example.omeka.net','/exhibits/show/synthetic/empty-trailing','https://example.omeka.net');
+$emptyTrailingPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyTrailingBlock,$emptyTrailingPreview);
+multimediaCheck(count($emptyTrailingPlan['blocks'])===2 && count($emptyTrailingPlan['warnings'])>0 && str_contains(implode(' ',$emptyTrailingPlan['warnings']),'Block 2 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted'),'empty blocks after substantive blocks are omitted with block-specific diagnostics');
+$videoTextVideo=$videoOnly;
+$videoTextVideo->html='<h1>Video text video</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"></div><p><iframe title="First video" src="https://archive.org/embed/synthetic-first"></iframe></p></div><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"></div><p>Intervening narrative remains.</p></div><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"></div><p><iframe title="Second video" src="https://archive.org/embed/synthetic-second"></iframe></p></div></div>';
+$videoTextVideoPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($videoTextVideo,'example.omeka.net','/exhibits/show/synthetic/video-text-video','https://example.omeka.net');
+$videoTextVideoPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($videoTextVideo,$videoTextVideoPreview);
+$videoTextVideoHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$videoTextVideoPlan['blocks']));
+multimediaCheck(strpos($videoTextVideoHtml,'synthetic-first')<strpos($videoTextVideoHtml,'Intervening narrative remains.') && strpos($videoTextVideoHtml,'Intervening narrative remains.')<strpos($videoTextVideoHtml,'synthetic-second'),'empty attachment containers preserve the reviewed video-text-video source sequence');
+$emptyPage=$videoOnly;
+$emptyPage->html='<h1>Empty page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div></div></div>';
+$emptyPagePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyPage,'example.omeka.net','/exhibits/show/synthetic/empty','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyPage,$emptyPagePreview);
+    throw new RuntimeException('FAIL: an empty source page was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted') && str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked with explicit omitted-block diagnostics');
+}
+$emptySourceController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$emptySourceController->html=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks.html');
+$emptySourcePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptySourceController,'example.omeka.net','/exhibits/show/synthetic/bibliography','https://example.omeka.net');
+$emptySourcePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptySourceController,$emptySourcePreview);
+multimediaCheck($emptySourcePreview['empty_source'] && $emptySourcePlan['requires_empty_page_review'] && count($emptySourcePlan['blocks'])===1 && $emptySourcePlan['blocks'][0]['o:layout']==='pageTitle','structurally empty source containers produce a title-only plan that requires explicit administrator approval');
+$notActuallyEmptyController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$notActuallyEmptyController->html='<h1>Extraction failure</h1><div id="exhibit-blocks"><script>unsupported source content</script></div>';
+$notActuallyEmptyPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($notActuallyEmptyController,'example.omeka.net','/exhibits/show/synthetic/not-empty','https://example.omeka.net');
+multimediaCheck(!$notActuallyEmptyPreview['empty_source'],'unsupported source content is not classified as a genuinely empty exhibit container');
+$outsideContentController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$outsideContentController->html='<h1>Extraction failure</h1><div id="content">Narrative outside the block container<div id="exhibit-blocks"></div></div>';
+$outsideContentPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($outsideContentController,'example.omeka.net','/exhibits/show/synthetic/outside-content','https://example.omeka.net');
+multimediaCheck(!$outsideContentPreview['empty_source'],'text outside an empty exhibit container is not mistaken for a genuinely empty source page');
+$outsideRootController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$outsideRootController->html='<h1>Extraction failure</h1><div id="exhibit-blocks"></div><p>Unextracted narrative</p>';
+$outsideRootPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($outsideRootController,'example.omeka.net','/exhibits/show/synthetic/outside-root','https://example.omeka.net');
+multimediaCheck(!$outsideRootPreview['empty_source'],'content outside the recognized wrapper is not mistaken for a genuinely empty source page');
+$diagnosticController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$diagnosticController->html='<h1>Signed URL review</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p><a href="https://assets.example.invalid/document.pdf?X-Amz-Signature=synthetic-secret&amp;X-Amz-Date=synthetic-date">Document</a></p><img src="https://assets.example.invalid/image.jpg?token=synthetic-secret" srcset="https://assets.example.invalid/image-large.jpg?signature=synthetic-secret 2x" style="background:url(https://assets.example.invalid/bg.jpg?token=synthetic-secret)" alt="Example"></div></div>';
+$diagnosticPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($diagnosticController,'example.omeka.net','/exhibits/show/synthetic/diagnostics','https://example.omeka.net');
+multimediaCheck(!str_contains($diagnosticPreview['blocks'][0]['diagnostic_html'],'synthetic-secret') && !str_contains(json_encode($diagnosticPreview['blocks'][0]['links']),'synthetic-secret') && !str_contains(json_encode($diagnosticPreview['blocks'][0]['images']),'synthetic-secret'),'admin-preview link, image and extracted HTML diagnostics omit signed query strings');
+$diagnosticBatch=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$diagnosticBatch->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/signed">Signed page</a></div>';
+$diagnosticBatch->pages['/exhibits/show/synthetic/signed']='<h1>Signed page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p><a href="https://assets.example.invalid/document.pdf?X-Amz-Signature=synthetic-secret">Document</a></p></div></div>';
+$diagnosticBatchPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($diagnosticBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+$signedBatchRow=$diagnosticBatchPlan['rows'][1];
+multimediaCheck(!str_contains(json_encode(array_map(fn($block)=>[$block['diagnostic_html']??null,array_map(fn($attachment)=>$attachment['diagnostic_caption']??null,$block['o:attachment']??[])],$signedBatchRow['diagnostic_blocks'])),'synthetic-secret'),'batch diagnostics redact signed query strings');
+multimediaCheck(str_contains(json_encode($signedBatchRow['plan']['blocks']),'synthetic-secret'),'planned page links retain their source query');
+$batchEmptyController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$batchEmptyController->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
+$batchEmptyController->pages['/exhibits/show/synthetic/bibliography']=$emptySourceController->html;
+$batchEmptyPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchEmptyController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchEmptyPlan['blocked'] && $batchEmptyPlan['requires_empty_page_review'] && $batchEmptyPlan['rows'][1]['plan']['requires_empty_page_review'],'batch preflight preserves a genuinely empty child page but requires separate administrator approval');
+$chromeController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$chromeController->html=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks-chrome.html');
+$chromePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($chromeController,'example.omeka.net','/exhibits/show/synthetic/bibliography','https://example.omeka.net');
+$chromePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($chromeController,$chromePreview);
+multimediaCheck($chromePreview['empty_source'] && $chromePlan['requires_empty_page_review'] && count($chromePlan['blocks'])===1,'empty container surrounded by standard Exhibit Builder chrome is a genuine empty page requiring approval');
+$batchChrome=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$batchChrome->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
+$batchChrome->pages['/exhibits/show/synthetic/bibliography']=$chromeController->html;
+$batchChromePlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchChrome,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchChromePlan['blocked'] && $batchChromePlan['requires_empty_page_review'],'batch preflight accepts chrome-wrapped empty page with separate approval');
+foreach (['<p>Unextracted narrative</p>','<iframe src="https://archive.org/embed/x"></iframe>','<script src="https://cdn.knightlab.com/libs/timeline3/embed.js"></script>','<h2>Other heading</h2>'] as $leak) {
+    $leaky=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+    $leaky->html=str_replace('<div id="exhibit-page-navigation">',$leak.'<div id="exhibit-page-navigation">',$chromeController->html);
+    $leakyPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($leaky,'example.omeka.net','/exhibits/show/synthetic/leaky','https://example.omeka.net');
+    multimediaCheck(!$leakyPreview['empty_source'],'chrome allowance does not hide real content: '.$leak);
+}
+$mapLayout=$videoOnly;
+$mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-unknown-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
+$mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapLayout,'example.omeka.net','/exhibits/show/synthetic/map','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($mapLayout,$mapPreview);
+    throw new RuntimeException('FAIL: unsupported map layout was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-unknown-map"; attachment types: video embed)') && str_contains($e->getMessage(),'Unsupported source layout') && str_contains($e->getMessage(),'manually'),'unsupported interactive layouts remain blocked with block, layout, attachment type, and review reason');
+}
+$susieGallery=$videoOnly;
+$susieGallery->html='<h1>Gallery extraction</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery "><div class="gallery captions-center"><div class="exhibit-item exhibit-gallery-item"><a href="/exhibits/show/susie-van-kirk/item/214" class="exhibit-item-link"><img src="https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/synthetic.jpg?signature=synthetic-secret" alt=""></a></div><div class="exhibit-item exhibit-gallery-item"><a href="/exhibits/show/susie-van-kirk/item/215" class="exhibit-item-link"><img src="https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/second.jpg" alt=""></a></div></div></div></div>';
+$susieGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($susieGallery,'example.omeka.net','/exhibits/show/synthetic/gallery','https://example.omeka.net');
+multimediaCheck(count($susieGalleryPreview['blocks'][0]['attachments'])===2 && array_column($susieGalleryPreview['blocks'][0]['attachments'],'id')===[214,215] && $susieGalleryPreview['blocks'][0]['settings']===['gallery captions-center'],'Omeka Classic layout-gallery thumbnail anchors are recognized in source order without retaining signed query values');
+$mapDatabase=new MultimediaDatabase();
+$mapController=new MultimediaController($mapDatabase,new MultimediaApi(new MultimediaItem(700)));
+$mapController->html=file_get_contents(__DIR__.'/fixtures/geolocation-map.html');
+$mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+multimediaCheck(!isset($mapPreview['blocks'][0]['map_error']) && array_column($mapPreview['blocks'][0]['map_locations'],'item_id')===[118,119],'literal map JSON is decoded without executing scripts and distinct items at identical coordinates remain ordered');
+multimediaCheck(array_column(array_values(array_filter($mapDatabase->queries,fn($query)=>str_contains($query[0],'remote_type = ?'))),1)===[['https://example.omeka.net/api','https://example.omeka.net/api/','item',118],['https://example.omeka.net/api','https://example.omeka.net/api/','item',119]],'map item mappings are queried only against the selected source Classic Importer endpoint');
+multimediaCheck(!str_contains(json_encode($mapPreview),'synthetic-secret') && !str_contains($mapPreview['blocks'][0]['html'],'OmekaMap') && !str_contains($mapPreview['blocks'][0]['html'],'leaflet-container'),'map previews never retain signed thumbnail values, source scripts, or generated Leaflet markup');
+multimediaCheck($mapController->queries===[],'map marker thumbnails are never fetched through the Classic Files API');
+$mapPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($mapController,$mapPreview);
+$mapHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$mapPlan['blocks']));
+multimediaCheck($mapPlan['requires_embed_review'] && array_column($mapPlan['map_resolutions'],'remote_item_id')===[118,119] && array_column($mapPlan['map_resolutions'],'local_item_id')===[700,700],'map fallback requires administrator approval and verifies each source-specific local item mapping');
+multimediaCheck(strpos($mapHtml,'Redwood Park Seminar')<strpos($mapHtml,'Second item at the same location') && str_contains($mapHtml,'Map source narrative remains intact.') && !str_contains($mapHtml,'leaflet-container') && !str_contains($mapHtml,'cloudfront.net') && !str_contains($mapHtml,'iframe'),'accessible map location-list fallback preserves marker and narrative order without importing map code or thumbnails');
+$badMapController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$badMapController->html=str_replace('"lat":41.2131788','"lat":91',$mapController->html);
+$badMapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($badMapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($badMapController,$badMapPreview);
+    throw new RuntimeException('FAIL: out-of-range map coordinates were accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Interactive map data could not be validated') && str_contains($e->getMessage(),'invalid coordinates'),'out-of-range map coordinates block fallback with a specific diagnostic');
+}
+$duplicateMapKeyController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$duplicateMapKeyController->html=str_replace('"lat":41.2131788','"lat":41.2131788,"lat":41.2131788',$mapController->html);
+$duplicateMapKeyPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($duplicateMapKeyController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($duplicateMapKeyController,$duplicateMapKeyPreview);
+    throw new RuntimeException('FAIL: duplicate map JSON keys were accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'duplicate object keys'),'ambiguous duplicate map JSON keys block conversion');
+}
+$mismatchedMarkerController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$mismatchedMarkerController->html=str_replace('\/item\/119\\" class=\\"exhibit-item-link\\"><img','\/item\/120\\" class=\\"exhibit-item-link\\"><img',$mapController->html);
+$mismatchedMarkerPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mismatchedMarkerController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($mismatchedMarkerController,$mismatchedMarkerPreview);
+    throw new RuntimeException('FAIL: mismatched map marker links were accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'title and thumbnail links refer to different items'),'map markers require title and thumbnail links to resolve to the same original item');
+}
+$missingMapDatabase=new MultimediaDatabase();
+$missingMapDatabase->itemMappings=[];
+$missingMapController=new MultimediaController($missingMapDatabase,new MultimediaApi(new MultimediaItem(700)));
+$missingMapController->html=$mapController->html;
+$missingMapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($missingMapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($missingMapController,$missingMapPreview);
+    throw new RuntimeException('FAIL: unmapped map items were accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Map marker original item 118 has missing source-specific item mapping'),'map fallback requires a unique source-specific item mapping');
+}
+$ambiguousMapDatabase=new MultimediaDatabase();
+$ambiguousMapDatabase->itemMappings=[['item_id'=>700],['item_id'=>702]];
+$ambiguousMapController=new MultimediaController($ambiguousMapDatabase,new MultimediaApi(new MultimediaItem(700)));
+$ambiguousMapController->html=$mapController->html;
+$ambiguousMapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($ambiguousMapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($ambiguousMapController,$ambiguousMapPreview);
+    throw new RuntimeException('FAIL: ambiguous map item mapping was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Map marker original item 118 has ambiguous source-specific item mapping'),'ambiguous map source mappings block location-list conversion');
+}
+$misownedMapController=new MultimediaController(new MultimediaDatabase(),new MismatchedMapApi());
+$misownedMapController->html=$mapController->html;
+$misownedMapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($misownedMapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($misownedMapController,$misownedMapPreview);
+    throw new RuntimeException('FAIL: mismatched local map item was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'mapping ownership could not be verified'),'map fallback rejects a local API item that differs from its Classic Importer mapping');
+}
 
 [$wrongMimeController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[pdfRecord('image/jpeg')]);
 multimediaFailure(fn()=>multimediaPlan($wrongMimeController),'missing','non-PDF Classic MIME type blocks PDF matching');

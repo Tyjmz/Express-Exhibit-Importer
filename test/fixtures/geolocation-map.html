@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><title>Synthetic map</title></head>
+<body>
+<h1>Synthetic map</h1>
+<div id="exhibit-blocks">
+<div class="exhibit-block layout-geolocation-map ">
+<script type="text/javascript">
+jQuery(window).on('load', function () {
+    var geolocation_map = new OmekaMap(
+        "geolocation_map_0",
+        {"latitude":40.8021,"longitude":-124.1637,"zoomLevel":9},
+        {"basemap":"CartoDB.Voyager","cluster":false,"custom_map":null});
+    geolocation_map.initMap();
+    var map_locations = [{"lat":41.2131788,"lng":-124.00462759999999,"html":"<div class=\"geolocation_balloon\"><div class=\"geolocation_balloon_title\"><a href=\"\/exhibits\/show\/archivedevelopment\/item\/118\" class=\"exhibit-item-link\">Redwood Park Seminar<\/a><\/div><a href=\"\/exhibits\/show\/archivedevelopment\/item\/118\" class=\"exhibit-item-link\"><img src=\"https:\/\/d1y502jg6fpugt.cloudfront.net\/25395\/archive\/square_thumbnails\/synthetic.jpg?Expires=synthetic-secret&amp;Signature=synthetic-signature&amp;Key-Pair-Id=synthetic-key\" alt=\"\"><\/a><\/div>"},{"lat":41.2131788,"lng":-124.00462759999999,"html":"<div class=\"geolocation_balloon\"><div class=\"geolocation_balloon_title\"><a href=\"\/exhibits\/show\/archivedevelopment\/item\/119\" class=\"exhibit-item-link\">Second item at the same location<\/a><\/div><a href=\"\/exhibits\/show\/archivedevelopment\/item\/119\" class=\"exhibit-item-link\"><img src=\"https:\/\/d1y502jg6fpugt.cloudfront.net\/25395\/archive\/square_thumbnails\/second.jpg?Signature=synthetic-other-signature\" alt=\"\"><\/a><\/div>"}];
+    for (var i = 0; i < map_locations.length; i++) {
+        var locationData = map_locations[i];
+        geolocation_map.addMarker([locationData.lat, locationData.lng], {}, locationData.html);
+    }
+    geolocation_map.fitMarkers();
+});
+</script>
+<div id="geolocation_map_0" class="geolocation-map exhibit-geolocation-map leaflet-container" tabindex="0"></div>
+<p>Map source narrative remains intact.</p>
+</div>
+</div>
+</body>
+</html>
