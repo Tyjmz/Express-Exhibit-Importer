@@ -414,6 +414,28 @@ try {
 } catch (RuntimeException $e) {
     multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted') && str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked with explicit omitted-block diagnostics');
 }
+$emptySourceController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$emptySourceController->html=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks.html');
+$emptySourcePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptySourceController,'example.omeka.net','/exhibits/show/synthetic/bibliography','https://example.omeka.net');
+$emptySourcePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptySourceController,$emptySourcePreview);
+multimediaCheck($emptySourcePreview['empty_source'] && $emptySourcePlan['requires_empty_page_review'] && count($emptySourcePlan['blocks'])===1 && $emptySourcePlan['blocks'][0]['o:layout']==='pageTitle','structurally empty source containers produce a title-only plan that requires explicit administrator approval');
+$notActuallyEmptyController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$notActuallyEmptyController->html='<h1>Extraction failure</h1><div id="exhibit-blocks"><script>unsupported source content</script></div>';
+$notActuallyEmptyPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($notActuallyEmptyController,'example.omeka.net','/exhibits/show/synthetic/not-empty','https://example.omeka.net');
+multimediaCheck(!$notActuallyEmptyPreview['empty_source'],'unsupported source content is not classified as a genuinely empty exhibit container');
+$outsideContentController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$outsideContentController->html='<h1>Extraction failure</h1><div id="content">Narrative outside the block container<div id="exhibit-blocks"></div></div>';
+$outsideContentPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($outsideContentController,'example.omeka.net','/exhibits/show/synthetic/outside-content','https://example.omeka.net');
+multimediaCheck(!$outsideContentPreview['empty_source'],'text outside an empty exhibit container is not mistaken for a genuinely empty source page');
+$outsideRootController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$outsideRootController->html='<h1>Extraction failure</h1><div id="exhibit-blocks"></div><p>Unextracted narrative</p>';
+$outsideRootPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($outsideRootController,'example.omeka.net','/exhibits/show/synthetic/outside-root','https://example.omeka.net');
+multimediaCheck(!$outsideRootPreview['empty_source'],'content outside the recognized wrapper is not mistaken for a genuinely empty source page');
+$batchEmptyController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$batchEmptyController->pages['/exhibits/show/synthetic']='<h1>Synthetic exhibit</h1><div id="content"><p>Exhibition introduction.</p><a href="/exhibits/show/synthetic/bibliography">Bibliography</a></div>';
+$batchEmptyController->pages['/exhibits/show/synthetic/bibliography']=$emptySourceController->html;
+$batchEmptyPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchEmptyController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchEmptyPlan['blocked'] && $batchEmptyPlan['requires_empty_page_review'] && $batchEmptyPlan['rows'][1]['plan']['requires_empty_page_review'],'batch preflight preserves a genuinely empty child page but requires separate administrator approval');
 $mapLayout=$videoOnly;
 $mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-unknown-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
 $mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapLayout,'example.omeka.net','/exhibits/show/synthetic/map','https://example.omeka.net');
