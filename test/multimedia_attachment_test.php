@@ -1,0 +1,424 @@
+<?php
+namespace Laminas\Mvc\Controller { class AbstractActionController {} }
+namespace Laminas\View\Model { class ViewModel {} }
+namespace {
+require_once __DIR__.'/../src/Controller/IndexController.php';
+
+use ExpressExhibitImporter\Controller\IndexController;
+use ExpressExhibitImporter\Controller\MediaResolutionException;
+
+function multimediaCheck($condition,$message) {
+    if (!$condition) throw new RuntimeException('FAIL: '.$message);
+}
+function multimediaFailure($callback,$status,$message) {
+    try { $callback(); }
+    catch (MediaResolutionException $e) {
+        multimediaCheck($e->status===$status,$message.' (got '.$e->status.')');
+        return;
+    }
+    throw new RuntimeException('FAIL: '.$message.' did not fail');
+}
+class MultimediaDatabase {
+    public $localPdfCandidates=[];
+    public $pdfMappings=[];
+    public $queries=[];
+    public function fetchAllAssociative($sql,$params) {
+        $this->queries[]=[$sql,$params];
+        if (str_contains($sql,'FROM media m')) return $this->localPdfCandidates;
+        if (str_contains($sql,'r.item_id = ?')) return $this->pdfMappings;
+        return [['item_id'=>700]];
+    }
+    public function fetchOne($sql,$params) { return false; }
+}
+class MultimediaMedia {
+    private $id;
+    private $source;
+    private $owner;
+    private $mime;
+    public function __construct($id,$source,$owner,$mime) { $this->id=$id; $this->source=$source; $this->owner=$owner; $this->mime=$mime; }
+    public function id() { return $this->id; }
+    public function source() { return $this->source; }
+    public function item() { return $this->owner; }
+    public function mediaType() { return $this->mime; }
+}
+class MultimediaItem {
+    private $id;
+    private $media=[];
+    public function __construct($id) { $this->id=$id; }
+    public function id() { return $this->id; }
+    public function media() { return $this->media; }
+    public function setMedia($media) { $this->media=$media; }
+}
+class MultimediaResponse {
+    private $item;
+    public function __construct($item) { $this->item=$item; }
+    public function getContent() { return $this->item; }
+}
+class MultimediaApi {
+    public $item;
+    public function __construct($item) { $this->item=$item; }
+    public function read($type,$id) {
+        if ($type!=='items' || (int)$id!==700) throw new RuntimeException('Unexpected local item lookup.');
+        return new MultimediaResponse($this->item);
+    }
+}
+class MultimediaController extends IndexController {
+    public $html;
+    public $records=[];
+    public $queries=[];
+    protected function document($host,$path,&$resolvedPath=null) {
+        $resolvedPath=$path;
+        $doc=new DOMDocument();
+        $doc->loadHTML('<?xml encoding="UTF-8">'.$this->html,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        return $doc;
+    }
+    protected function fileApiPage($host,$path) {
+        $this->queries[]=$path;
+        return $this->records;
+    }
+}
+class MultimediaBatchController extends MultimediaController {
+    public $pages=[];
+    protected function document($host,$path,&$resolvedPath=null) {
+        $resolvedPath=$path;
+        if (!isset($this->pages[$path])) throw new RuntimeException('Unexpected synthetic page.');
+        $doc=new DOMDocument();
+        $doc->loadHTML('<?xml encoding="UTF-8">'.$this->pages[$path],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        return $doc;
+    }
+}
+function multimediaController(array $localMedia,array $records=[]) {
+    $item=new MultimediaItem(700);
+    $media=[];
+    foreach ($localMedia as [$id,$source,$mime]) $media[]=new MultimediaMedia($id,$source,$item,$mime);
+    $item->setMedia($media);
+    $controller=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($item));
+    $controller->records=$records;
+    return [$controller,$item];
+}
+function directPdfController($sourceUrl,array $localRows,array $mappingRows,array $remoteFiles,array $localMedia) {
+    $item=new MultimediaItem(700);
+    $media=[];
+    foreach ($localMedia as [$id,$source,$mime]) $media[]=new MultimediaMedia($id,$source,$item,$mime);
+    $item->setMedia($media);
+    $database=new MultimediaDatabase();
+    $database->localPdfCandidates=$localRows;
+    $database->pdfMappings=$mappingRows;
+    $controller=new MultimediaController($database,new MultimediaApi($item));
+    $controller->records=$remoteFiles;
+    $controller->html='<h1>Direct synthetic PDF</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"><div class="exhibit-item"><iframe title="Direct synthetic PDF" src="'.htmlspecialchars($sourceUrl,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"></iframe><div class="exhibit-item-caption">Direct PDF caption and attribution.</div></div><div class="exhibit-item"><iframe title="Synthetic Internet Archive video" src="https://archive.org/embed/synthetic-mixed-video"></iframe><div class="exhibit-item-caption">Mixed video caption.</div></div></div><p>Mixed PDF/video narrative in source order.</p></div></div>';
+    return [$controller,$item,$database];
+}
+function multimediaPlan($controller,$html=null) {
+    if ($html!==null) $controller->html=$html;
+    elseif (empty($controller->html)) $controller->html=file_get_contents(__DIR__.'/fixtures/pdf-archive-media.html');
+    $preview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($controller,'example.omeka.net','/exhibits/show/synthetic/multimedia','https://example.omeka.net');
+    return [$preview,(new ReflectionMethod(IndexController::class,'plan'))->invoke($controller,$preview)];
+}
+function pdfRecord($mime='application/pdf',$filename='synthetic-document.pdf',$url='https://example.omeka.net/files/original/synthetic-document.pdf',$item=42,$id=901) {
+    return ['id'=>$id,'item'=>['id'=>$item],'mime_type'=>$mime,'original_filename'=>$filename,'file_urls'=>['original'=>$url]];
+}
+
+$archive=IndexController::validateEmbedUrl('https://archive.org/embed/synthetic-video-identifier');
+multimediaCheck($archive['valid'] && $archive['provider']==='Internet Archive video','exact Internet Archive video URL validates');
+foreach ([
+    'https://www.archive.org/embed/synthetic-video-identifier',
+    'https://archive.org.evil.invalid/embed/synthetic-video-identifier',
+    'http://archive.org/embed/synthetic-video-identifier',
+    'https://archive.org/embed/../other',
+    'https://archive.org/embed/synthetic-video-identifier?token=synthetic-secret',
+    'https://archive.org/details/synthetic-video-identifier',
+] as $url) multimediaCheck(!IndexController::validateEmbedUrl($url)['valid'],'unsafe or unsupported Archive URL is rejected: '.$url);
+
+$pdfViewer='https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf';
+$describePdf=new ReflectionMethod(IndexController::class,'describePdfViewer');
+multimediaCheck($describePdf->invoke(null,$pdfViewer,'example.omeka.net')['valid'],'supported PdfEmbed viewer extracts an original PDF URL');
+$localizedViewer=str_replace('.pdf','.pdf#locale=fr-FR',$pdfViewer);
+multimediaCheck($describePdf->invoke(null,$localizedViewer,'example.omeka.net')['valid'],'PdfEmbed locale fragment is allowed without changing the PDF source identity');
+foreach ([
+    'https://evil.example/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'http://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf&download=1',
+    'https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf&file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fother.pdf',
+    'https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.jpg',
+    'https://example.omeka.net:443/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'https://user@example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'https://example.omeka.net/plugins/PdfEmbed/other/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=%2Ffiles%2Foriginal%2Fsynthetic-document.pdf',
+    'https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fexample.omeka.net%2Ffiles%2Foriginal%2F%252e%252e%2Fsynthetic-document.pdf',
+] as $url) multimediaCheck(!$describePdf->invoke(null,$url,'example.omeka.net')['valid'],'unsafe PdfEmbed URL is rejected: '.$url);
+$externalPdfViewer='https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file=https%3A%2F%2Fstorage.example.invalid%2Fhistoric%2Fproposal.pdf';
+multimediaCheck($describePdf->invoke(null,$externalPdfViewer,'example.omeka.net')['valid'],'approved local PDF viewer may reference a historical external PDF URL without fetching it');
+$describePdfEmbed=new ReflectionMethod(IndexController::class,'describePdfEmbed');
+$pdfPageUrl='https://example.omeka.net/exhibits/show/synthetic/proposal';
+$protocolRelativePdf='//storage.example.invalid/historic/path/original-proposal.pdf?X-Amz-Signature=synthetic-secret&X-Amz-Date=synthetic-date#page=3';
+$normalizedProtocolRelative=$describePdfEmbed->invoke(null,$protocolRelativePdf,'example.omeka.net',$pdfPageUrl);
+multimediaCheck($normalizedProtocolRelative['valid'] && $normalizedProtocolRelative['source_identity']==='https://storage.example.invalid/historic/path/original-proposal.pdf','protocol-relative direct PDF URLs normalize to HTTPS, omit temporary signing data, and strip a safe page fragment');
+$relativePdf=$describePdfEmbed->invoke(null,'/files/original/synthetic-document.pdf','example.omeka.net',$pdfPageUrl);
+multimediaCheck($relativePdf['valid'] && $relativePdf['source_identity']==='https://example.omeka.net/files/original/synthetic-document.pdf','root-relative direct PDF URLs resolve against the selected HTTPS source host');
+$sameOriginPdf='https://example.omeka.net/files/original/synthetic-document.pdf';
+$sameOriginRow=['media_id'=>1905,'item_id'=>700,'source'=>$sameOriginPdf,'media_type'=>'application/pdf'];
+[$relativeController]=directPdfController('/files/original/synthetic-document.pdf',[$sameOriginRow],[['remote_id'=>42]],[pdfRecord('application/pdf',$sameOriginPdf,$sameOriginPdf,42,909)],[[1905,$sameOriginPdf,'application/pdf']]);
+[,$relativePlan]=multimediaPlan($relativeController);
+multimediaCheck($relativePlan['media_resolutions'][0]['media_id']===1905,'root-relative direct PDF references resolve and match existing source-host Omeka media');
+$pageRelativePdf=$describePdfEmbed->invoke(null,'../../files/original/synthetic-document.pdf','example.omeka.net',$pdfPageUrl);
+multimediaCheck(!$pageRelativePdf['valid'] && $pageRelativePdf['candidate'] && str_contains($pageRelativePdf['reason'],'could not be safely resolved'),'path traversal in relative PDF references is diagnosed and rejected');
+$portPdf=$describePdfEmbed->invoke(null,'https://storage.example.invalid:8443/historic/proposal.pdf','example.omeka.net',$pdfPageUrl);
+multimediaCheck(!$portPdf['valid'] && str_contains($portPdf['reason'],'Explicit ports'),'explicit PDF source ports remain rejected with a stage-specific diagnostic');
+$badFragmentPdf=$describePdfEmbed->invoke(null,'https://storage.example.invalid/historic/proposal.pdf#javascript:alert(1)','example.omeka.net',$pdfPageUrl);
+multimediaCheck(!$badFragmentPdf['valid'] && $badFragmentPdf['stage']==='fragment validation','nonstandard PDF fragments are not accepted');
+$doubleEncodedViewer='https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file='.rawurlencode(rawurlencode('https://storage.example.invalid/historic/proposal.pdf'));
+$doubleEncodedPdf=$describePdfEmbed->invoke(null,$doubleEncodedViewer,'example.omeka.net',$pdfPageUrl);
+multimediaCheck(!$doubleEncodedPdf['valid'] && $doubleEncodedPdf['candidate'] && $doubleEncodedPdf['stage']==='PDF viewer file parameter','nested double-encoded viewer URLs are rejected at the viewer-parameter stage');
+
+$record=pdfRecord();
+[$controller]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[$record]);
+[$preview,$plan]=multimediaPlan($controller);
+multimediaCheck(count($preview['blocks'][0]['attachments'])===1 && $preview['blocks'][0]['attachments'][0]['type']==='pdf','PDF viewer is extracted as a PDF attachment');
+multimediaCheck($preview['embeds'] && count($preview['embeds'])===1 && $preview['embeds'][0]['provider']==='Internet Archive video','Internet Archive video remains a separately detected external embed');
+multimediaCheck(!str_contains($preview['blocks'][0]['html'],'PdfEmbed') && !str_contains($preview['blocks'][0]['html'],'synthetic-document.pdf'),'obsolete viewer URL and document URL are omitted from extracted preview HTML');
+multimediaCheck($plan['requires_embed_review'],'Internet Archive video requires administrator approval');
+$mediaBlocks=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck(count($mediaBlocks)===1 && $mediaBlocks[0]['o:attachment'][0]['o:media']['o:id']===1901,'native Omeka media attachment uses the exact local PDF');
+multimediaCheck($mediaBlocks[0]['o:attachment'][0]['o:caption']==='Synthetic document caption and attribution.','PDF caption and attribution are attached to the PDF occurrence');
+multimediaCheck($plan['media_resolutions'][0]['type']==='pdf' && $plan['media_resolutions'][0]['method']==='Exact embedded PDF URL match via Classic file metadata','PDF resolution diagnostics identify the media type and exact match');
+$html=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$plan['blocks']));
+multimediaCheck(str_contains($html,'https://archive.org/embed/synthetic-video-identifier') && str_contains($html,'Open Synthetic Internet Archive video'),'video uses a descriptive external link fallback');
+multimediaCheck(str_contains($html,'Synthetic video caption.'),'video caption is preserved with its individual media occurrence');
+multimediaCheck(str_contains($html,'Synthetic multimedia narrative remains in source order.'),'narrative content is preserved alongside attachments');
+multimediaCheck(!preg_match('~<iframe\b|pdf-embed-js|PdfEmbed~i',$html),'neither PDF viewer nor arbitrary iframe is migrated');
+
+$signedHtml=str_replace(
+    'files%2Foriginal%2Fsynthetic-document.pdf',
+    'files%2Foriginal%2Fsynthetic-document.pdf%3Fsignature%3Dsynthetic-expiring-token',
+    file_get_contents(__DIR__.'/fixtures/pdf-archive-media.html')
+);
+[$signedController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[$record]);
+[$signedPreview,$signedPlan]=multimediaPlan($signedController,$signedHtml);
+multimediaCheck($signedPlan['media_resolutions'][0]['media_id']===1901,'temporary PDF signing query is ignored only for exact matching existing local media');
+multimediaCheck(!str_contains(json_encode($signedPreview),'synthetic-expiring-token'),'temporary PDF credentials are not exposed in preview output');
+
+$historicalPdf='https://storage.example.invalid/historic/path/original-proposal.pdf';
+$cloudFront='https://d1234567890.cloudfront.net/current-storage-name.pdf';
+$historicalRecord=pdfRecord('application/pdf',$historicalPdf,$cloudFront,42,902);
+$historicalLocalRow=['media_id'=>1903,'item_id'=>700,'source'=>$historicalPdf,'media_type'=>'application/pdf'];
+[$directController]=directPdfController(
+    $historicalPdf,
+    [$historicalLocalRow],
+    [['remote_id'=>42]],
+    [$historicalRecord],
+    [[1903,$historicalPdf,'application/pdf']]
+);
+[$directPreview,$directPlan]=multimediaPlan($directController);
+$protocolRelativeRecord=pdfRecord('application/pdf',$historicalPdf,'https://d1234567890.cloudfront.net/current-storage-name.pdf',42,908);
+[$protocolRelativeController]=directPdfController($protocolRelativePdf,[$historicalLocalRow],[['remote_id'=>42]],[$protocolRelativeRecord],[[1903,$historicalPdf,'application/pdf']]);
+[$protocolRelativePreview,$protocolRelativePlan]=multimediaPlan($protocolRelativeController);
+multimediaCheck($protocolRelativePreview['blocks'][0]['attachments'][0]['type']==='pdf' && $protocolRelativePlan['media_resolutions'][0]['media_id']===1903 && count($protocolRelativeController->queries)===1,'protocol-relative direct PDF extraction reaches exact mapped-file resolution during preflight');
+$directMedia=array_values(array_filter($directPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck(count($directPreview['blocks'][0]['attachments'])===1 && $directPreview['blocks'][0]['attachments'][0]['id']===null,'direct PDF URL is recognized without an explicit item link');
+multimediaCheck($directMedia[0]['o:attachment'][0]['o:item']['o:id']===700 && $directMedia[0]['o:attachment'][0]['o:media']['o:id']===1903,'historical direct PDF source resolves through mapped existing local media');
+multimediaCheck($directPlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1903,'method'=>'Exact embedded PDF URL match via Classic original_filename'],'direct PDF resolution records source item, local item, media, and exact matching method');
+multimediaCheck($directController->queries===['/api/files?item=42&page=1&per_page=50'],'PDF resolution uses only the validated source Files API transport and never fetches the external PDF URL');
+multimediaCheck($directMedia[0]['o:attachment'][0]['o:caption']==='Direct PDF caption and attribution.','direct PDF caption remains associated with the native media attachment');
+$directHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$directPlan['blocks']));
+multimediaCheck(str_contains($directHtml,'https://archive.org/embed/synthetic-mixed-video') && str_contains($directHtml,'Mixed video caption.') && str_contains($directHtml,'Mixed PDF/video narrative in source order.'),'mixed direct PDF, Internet Archive video, captions, and narrative are preserved without unresolved multimedia errors');
+multimediaCheck(!str_contains($directHtml,'historic/path/original-proposal.pdf') && !str_contains($directHtml,'cloudfront.net'),'historical or expiring PDF URLs are never emitted in page HTML');
+$credentialBearingHtml='<h1>Entity encoded synthetic PDF</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items"><div class="exhibit-item"><iframe title="Historical proposal" src="//storage.example.invalid/historic/path/original-proposal.pdf?X-Amz-Signature=synthetic-secret&amp;X-Amz-Date=synthetic-date#page=3"></iframe><div class="exhibit-item-caption">Entity encoded caption.</div></div></div><p>Entity encoded narrative.</p></div></div>';
+[$entityController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
+[$entityPreview,$entityPlan]=multimediaPlan($entityController,$credentialBearingHtml);
+multimediaCheck($entityPreview['blocks'][0]['attachments'][0]['type']==='pdf' && $entityPlan['media_resolutions'][0]['media_id']===1903,'DOM-decoded HTML entities and nested signed query values do not prevent exact direct PDF resolution');
+multimediaCheck(!str_contains(json_encode($entityPreview),'synthetic-secret') && !str_contains(json_encode($entityPlan),'synthetic-secret'),'PDF signing credentials are absent from preview and planned output');
+$fileUrlsMatch=pdfRecord('application/pdf','legacy-upload-label',$cloudFront,42,905);
+$fileUrlsMatch['file_urls']['original']=$historicalPdf;
+[$fileUrlsController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[$fileUrlsMatch],[[1903,$historicalPdf,'application/pdf']]);
+[, $fileUrlsPlan]=multimediaPlan($fileUrlsController);
+multimediaCheck(str_contains($fileUrlsPlan['media_resolutions'][0]['method'],'file_urls.original'),'exact Classic file_urls.original identity resolves even when original_filename is not a URL');
+$viewerWithoutItemLink='https://example.omeka.net/plugins/PdfEmbed/views/shared/pdf-embed-js/web/viewer.html?file='.rawurlencode($historicalPdf);
+[$viewerController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
+$viewerController->html='<h1>Viewer without item link</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><iframe title="Historical proposal" src="'.htmlspecialchars($viewerWithoutItemLink,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"></iframe><div class="exhibit-item-caption">Viewer PDF caption.</div><p>Viewer PDF narrative.</p></div></div>';
+[$viewerPreview,$viewerPlan]=multimediaPlan($viewerController);
+multimediaCheck($viewerPreview['blocks'][0]['attachments'][0]['id']===null && $viewerPlan['media_resolutions'][0]['media_id']===1903,'PdfEmbed viewer without an explicit item link resolves the exact existing local PDF');
+
+$titlePdf='https://synthetic-bucket.s3.amazonaws.com/historical/proposal.pdf';
+$viewerPdf='https://synthetic.cloudfront.net/files/current.pdf';
+$titleRow=['media_id'=>1906,'item_id'=>700,'source'=>$titlePdf,'media_type'=>'application/pdf'];
+$titleRecord=pdfRecord('application/pdf',$titlePdf,$viewerPdf,42,910);
+$titleFixture=file_get_contents(__DIR__.'/fixtures/pdf-viewer-historical-title.html');
+[$titleController,,$titleDatabase]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+[$titlePreview,$titlePlan]=multimediaPlan($titleController,$titleFixture);
+multimediaCheck($titlePreview['blocks'][0]['attachments'][0]['historical_source']===$titlePdf && $titlePreview['blocks'][0]['attachments'][0]['src']===$viewerPdf,'relative viewer extracts the historical title and decoded current PDF identities');
+multimediaCheck($titlePlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1906,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original'],'historical title and current viewer identities select the native local PDF');
+multimediaCheck($titleController->queries===['/api/files?item=42&page=1&per_page=50'],'title matching queries only the mapped item Files API and never fetches either PDF');
+$mappingQueries=array_values(array_filter($titleDatabase->queries,fn($query)=>str_contains($query[0],'r.item_id = ?')));
+multimediaCheck(count($mappingQueries)===1 && $mappingQueries[0][1]===[700,'https://example.omeka.net/api','https://example.omeka.net/api/','item'],'historical title mapping lookup is restricted to the selected source endpoint and local parent');
+multimediaCheck(!str_contains(json_encode($titlePreview),'synthetic-secret') && !str_contains(json_encode($titlePlan),'synthetic-secret') && !str_contains(json_encode($titlePreview),'synthetic-key'),'signed viewer credentials never appear in preview or output');
+$titleMedia=array_values(array_filter($titlePlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck($titleMedia[0]['o:attachment'][0]['o:caption']==='Synthetic PDF caption and attribution.','historical title matching preserves the caption');
+$batchItem=new MultimediaItem(700);
+$batchItem->setMedia([new MultimediaMedia(1906,$titlePdf,$batchItem,'application/pdf')]);
+$batchDatabase=new MultimediaDatabase();
+$batchDatabase->localPdfCandidates=[$titleRow];
+$batchDatabase->pdfMappings=[['remote_id'=>42]];
+$batchController=new MultimediaBatchController($batchDatabase,new MultimediaApi($batchItem));
+$batchController->records=[$titleRecord];
+$batchController->pages=[
+    '/exhibits/show/synthetic'=>'<h1>Synthetic exhibit</h1><div id="content"><p>Exhibit introduction.</p><a href="/exhibits/show/synthetic/proposal">Proposal</a></div>',
+    '/exhibits/show/synthetic/proposal'=>$titleFixture,
+];
+$batchPlan=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($batchController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$batchPlan['blocked'] && $batchPlan['rows'][1]['media_resolutions'][0]['media_id']===1906,'batch preflight resolves the historical-title viewer to the existing native PDF');
+
+$titleCases=[
+    ['missing historical metadata',[pdfRecord('application/pdf','proposal.pdf',$viewerPdf,42,911)],'missing'],
+    ['different viewer metadata',[pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,912)],'missing'],
+    ['identities on separate files',[pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,913),pdfRecord('application/pdf','other.pdf',$viewerPdf,42,914)],'missing'],
+    ['ambiguous historical identity',[$titleRecord,pdfRecord('application/pdf',$titlePdf,'https://synthetic.cloudfront.net/files/other.pdf',42,915)],'ambiguous'],
+    ['ambiguous viewer identity',[$titleRecord,pdfRecord('application/pdf','other.pdf',$viewerPdf,42,916)],'ambiguous'],
+    ['incorrect remote MIME',[pdfRecord('image/jpeg',$titlePdf,$viewerPdf,42,917)],'missing'],
+    ['incorrect remote ownership',[pdfRecord('application/pdf',$titlePdf,$viewerPdf,99,918)],'missing'],
+];
+$conflictingOriginals=$titleRecord;
+$conflictingOriginals['file_urls']['original']=[$viewerPdf,'https://synthetic.cloudfront.net/files/other.pdf'];
+$titleCases[]=['conflicting original URLs on one file',[$conflictingOriginals],'ambiguous'];
+foreach ($titleCases as [$label,$records,$status]) {
+    [$caseController]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],$records,[[1906,$titlePdf,'application/pdf']]);
+    multimediaFailure(fn()=>multimediaPlan($caseController,$titleFixture),$status,'historical title matching blocks '.$label);
+}
+[$titleMissingMapping]=directPdfController($viewerPdf,[$titleRow],[],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleMissingMapping,$titleFixture),'missing','historical title matching requires a source-endpoint mapping');
+multimediaCheck($titleMissingMapping->queries===[],'missing mapping prevents remote file lookups');
+[$titleAmbiguousMapping]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42],['remote_id'=>43]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleAmbiguousMapping,$titleFixture),'ambiguous','historical title matching requires a unique source-endpoint mapping');
+[$titleAmbiguousLocal]=directPdfController($viewerPdf,[$titleRow,['media_id'=>1907,'item_id'=>701,'source'=>$titlePdf,'media_type'=>'application/pdf']],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($titleAmbiguousLocal,$titleFixture),'ambiguous','historical title matching requires a unique local PDF source');
+[$titleBadMime]=directPdfController($viewerPdf,[array_merge($titleRow,['media_type'=>'image/jpeg'])],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'image/jpeg']]);
+multimediaFailure(fn()=>multimediaPlan($titleBadMime,$titleFixture),'missing','historical title matching requires local PDF MIME');
+[$titleBadOwner,$titleItem]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$titleItem->setMedia([new MultimediaMedia(1906,$titlePdf,new MultimediaItem(999),'application/pdf')]);
+try {
+    multimediaPlan($titleBadOwner,$titleFixture);
+    throw new RuntimeException('FAIL: wrong local owner was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'ownership'),'historical title matching verifies local media ownership');
+}
+[$titleLinkedMismatch]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$mismatchedItemFixture=str_replace('<iframe title=','<a href="/items/show/43">Other item</a><iframe title=',$titleFixture);
+multimediaFailure(fn()=>multimediaPlan($titleLinkedMismatch,$mismatchedItemFixture),'missing','an item link contradicting the historical source mapping blocks matching');
+[$badTitleController]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
+$badTitleFixture=str_replace($titlePdf,'https://user:synthetic-secret@synthetic-bucket.s3.amazonaws.com/historical/proposal.pdf',$titleFixture);
+try {
+    multimediaPlan($badTitleController,$badTitleFixture);
+    throw new RuntimeException('FAIL: unsafe historical title was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'invalid historical source URL') && !str_contains($e->getMessage(),'synthetic-secret'),'invalid title is blocked without disclosing credentials');
+}
+multimediaCheck(!$describePdfEmbed->invoke(null,'https://user:synthetic-secret@synthetic.cloudfront.net/files/current.pdf#page=2','example.omeka.net',$pdfPageUrl)['valid'],'fragment normalization cannot discard URL credentials');
+
+[$wrongEndpointController]=directPdfController($historicalPdf,[$historicalLocalRow],[],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
+try {
+    multimediaPlan($wrongEndpointController);
+    throw new RuntimeException('FAIL: wrong source endpoint mapping was accepted');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->status==='missing' && str_contains($e->getMessage(),'selected source endpoint'),'mapping from a different Classic Importer endpoint is not used');
+}
+$ambiguousLocalRow=['media_id'=>1904,'item_id'=>701,'source'=>$historicalPdf,'media_type'=>'application/pdf'];
+[$ambiguousDirectController]=directPdfController($historicalPdf,[$historicalLocalRow,$ambiguousLocalRow],[['remote_id'=>42]],[$historicalRecord],[[1903,$historicalPdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($ambiguousDirectController),'ambiguous','multiple exact local source matches block direct PDF resolution');
+$ambiguousRemote=pdfRecord('application/pdf',$historicalPdf,$cloudFront,42,903);
+[$ambiguousRemoteController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[$historicalRecord,$ambiguousRemote],[[1903,$historicalPdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($ambiguousRemoteController),'ambiguous','multiple exact remote file identities block direct PDF resolution');
+[$filenameOnlyController]=directPdfController(
+    $historicalPdf,
+    [$historicalLocalRow],
+    [['remote_id'=>42]],
+    [pdfRecord('application/pdf','original-proposal.pdf',$cloudFront,42,906)],
+    [[1903,$historicalPdf,'application/pdf']]
+);
+multimediaFailure(fn()=>multimediaPlan($filenameOnlyController),'missing','matching basename without an exact remote URL identity is rejected');
+[$badMimeDirectController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[pdfRecord('image/jpeg',$historicalPdf,$cloudFront,42,904)],[[1903,$historicalPdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($badMimeDirectController),'missing','non-PDF direct remote file metadata blocks matching');
+[$badOwnerDirectController]=directPdfController($historicalPdf,[$historicalLocalRow],[['remote_id'=>42]],[pdfRecord('application/pdf',$historicalPdf,$cloudFront,99,907)],[[1903,$historicalPdf,'application/pdf']]);
+multimediaFailure(fn()=>multimediaPlan($badOwnerDirectController),'missing','direct PDF remote file ownership must match the selected mapped item');
+$unsupportedDirectMixed=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$unsupportedDirectMixed->html='<h1>Rejected mixed media</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery"><div class="exhibit-items"><div class="exhibit-item"><iframe title="Ported PDF" src="https://storage.example.invalid:8443/historic/proposal.pdf?token=synthetic-secret"></iframe><div class="exhibit-item-caption">PDF caption.</div></div><div class="exhibit-item"><iframe title="Valid archive video" src="https://archive.org/embed/synthetic-video"></iframe><div class="exhibit-item-caption">Video caption.</div></div></div><p>Mixed narrative.</p></div></div>';
+$mixedDiagnosticPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($unsupportedDirectMixed,'example.omeka.net','/exhibits/show/synthetic/rejected-mixed','https://example.omeka.net');
+multimediaCheck(count($mixedDiagnosticPreview['blocks'][0]['images'])===0 && count($mixedDiagnosticPreview['blocks'][0]['embeds'])===2,'mixed non-image attachments are classified without requiring image elements');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($unsupportedDirectMixed,$mixedDiagnosticPreview);
+    throw new RuntimeException('FAIL: unsupported mixed PDF was ignored');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Direct PDF recognition failed at PDF source validation') && str_contains($e->getMessage(),'Explicit ports') && !str_contains($e->getMessage(),'synthetic-secret'),'mixed-media preflight reports the exact safe PDF recognition stage instead of the generic missing-image error');
+}
+[$videoOnlyController]=multimediaController([],[]);
+$videoOnly=$videoOnlyController;
+$videoOnly->html='<h1>Video only</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><iframe title="Synthetic Internet Archive video" src="https://archive.org/embed/synthetic-video-identifier"></iframe><p>Video-only narrative.</p></div></div>';
+$videoPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($videoOnly,'example.omeka.net','/exhibits/show/synthetic/video','https://example.omeka.net');
+$videoPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($videoOnly,$videoPreview);
+multimediaCheck(!array_filter($videoPlan['blocks'],fn($block)=>$block['o:layout']==='media'),'valid video-only file-text blocks do not create an empty Omeka media block');
+multimediaCheck(str_contains(implode(' ',array_column(array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']:['html'=>''],$videoPlan['blocks']),'html')),'Video-only narrative.'),'file-text blocks with a valid external video and no images are supported');
+$galleryOnly=$videoOnly;
+$galleryOnly->html='<h1>Video gallery</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery"><div class="exhibit-items gallery"><iframe title="Gallery video" src="https://archive.org/embed/synthetic-gallery-video"></iframe><div class="exhibit-item-caption">Gallery video caption.</div></div><p>Gallery video narrative.</p></div></div>';
+$galleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($galleryOnly,'example.omeka.net','/exhibits/show/synthetic/video-gallery','https://example.omeka.net');
+$galleryPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($galleryOnly,$galleryPreview);
+$galleryHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$galleryPlan['blocks']));
+multimediaCheck(!array_filter($galleryPlan['blocks'],fn($block)=>$block['o:layout']==='media'),'recognized Internet Archive gallery does not produce an unresolved or empty media attachment');
+multimediaCheck(str_contains($galleryHtml,'Open Gallery video') && str_contains($galleryHtml,'Gallery video caption.') && str_contains($galleryHtml,'Gallery video narrative.'),'Internet Archive gallery fallback preserves caption and narrative content');
+$timelineOnly=$videoOnly;
+$timelineOnly->html='<h1>Timeline only</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><iframe title="Synthetic timeline" src="https://cdn.knightlab.com/libs/timeline3/latest/embed/index.html?source=1SyntheticTimelineSourceID"></iframe><p>Timeline-only narrative.</p></div></div>';
+$timelinePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($timelineOnly,'example.omeka.net','/exhibits/show/synthetic/timeline','https://example.omeka.net');
+$timelinePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($timelineOnly,$timelinePreview);
+multimediaCheck($timelinePlan['requires_embed_review'] && !array_filter($timelinePlan['blocks'],fn($block)=>$block['o:layout']==='media'),'TimelineJS-only file-text content retains the reviewed fallback without an empty media block');
+$orderedVideos=$videoOnly;
+$orderedVideos->html='<h1>Ordered videos</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><iframe title="First video" src="https://archive.org/embed/synthetic-first-video"></iframe><div class="exhibit-item-caption">First video caption.</div><iframe title="Second video" src="https://archive.org/embed/synthetic-second-video"></iframe><div class="exhibit-item-caption">Second video caption.</div><p>Ordered video narrative.</p></div></div>';
+$orderedPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($orderedVideos,'example.omeka.net','/exhibits/show/synthetic/ordered','https://example.omeka.net');
+$orderedPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($orderedVideos,$orderedPreview);
+$orderedHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$orderedPlan['blocks']));
+multimediaCheck(strpos($orderedHtml,'synthetic-first-video')<strpos($orderedHtml,'synthetic-second-video'),'multiple external video fallbacks retain source order');
+multimediaCheck(strpos($orderedHtml,'First video caption.')<strpos($orderedHtml,'Second video caption.'),'individual video captions retain source order');
+
+[$wrongMimeController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[pdfRecord('image/jpeg')]);
+multimediaFailure(fn()=>multimediaPlan($wrongMimeController),'missing','non-PDF Classic MIME type blocks PDF matching');
+[$wrongLocalController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','image/jpeg']],[$record]);
+multimediaFailure(fn()=>multimediaPlan($wrongLocalController),'missing','non-PDF local Omeka media cannot satisfy a PDF attachment');
+[$missingController]=multimediaController([[1901,'https://example.omeka.net/files/original/other.pdf','application/pdf']],[]);
+multimediaFailure(fn()=>multimediaPlan($missingController),'missing','unresolved PDF attachment is blocked rather than guessed');
+[$wrongOwnerController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[pdfRecord('application/pdf','synthetic-document.pdf','https://example.omeka.net/files/original/synthetic-document.pdf',99)]);
+multimediaFailure(fn()=>multimediaPlan($wrongOwnerController),'missing','incorrect Classic file item ownership blocks PDF matching');
+[$ambiguousController]=multimediaController([
+    [1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf'],
+    [1902,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf'],
+],[$record]);
+multimediaFailure(fn()=>multimediaPlan($ambiguousController),'ambiguous','ambiguous existing PDF media is blocked');
+$wrongOwnerItem=new MultimediaItem(999);
+$ownerMismatch=new MultimediaMedia(1901,'https://example.omeka.net/files/original/synthetic-document.pdf',$wrongOwnerItem,'application/pdf');
+$mappedItem=new MultimediaItem(700); $mappedItem->setMedia([$ownerMismatch]);
+$ownerController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($mappedItem)); $ownerController->records=[$record];
+$ownerBlocked=false;
+try { multimediaPlan($ownerController); }
+catch (RuntimeException $e) { $ownerBlocked=str_contains($e->getMessage(),'ownership'); }
+multimediaCheck($ownerBlocked,'media ownership mismatch blocks PDF resolution');
+
+$standaloneController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$standaloneController->html='<h1>Standalone PDF</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Narrative.</p></div><iframe title="Standalone PDF" src="'.$pdfViewer.'"></iframe></div>';
+$standalonePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($standaloneController,'example.omeka.net','/exhibits/show/synthetic/standalone','https://example.omeka.net');
+multimediaCheck(count($standalonePreview['standalone_attachments'])===1,'standalone PdfEmbed viewer is reported rather than silently discarded');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($standaloneController,$standalonePreview);
+    throw new RuntimeException('FAIL: standalone PDF import was not blocked');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'outside a recognized content block'),'standalone PDF without safe item/caption association blocks import');
+}
+
+$unsupportedController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$unsupportedController->html='<h1>Unsupported media</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Narrative remains in source.</p><video controls><source src="https://media.example.invalid/synthetic.mp4" type="video/mp4"></video></div></div>';
+$unsupportedPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($unsupportedController,'example.omeka.net','/exhibits/show/synthetic/unsupported','https://example.omeka.net');
+multimediaCheck($unsupportedPreview['blocks'][0]['unsupported_media'][0]['type']==='video','unsupported HTML5 media is classified in preflight');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($unsupportedController,$unsupportedPreview);
+    throw new RuntimeException('FAIL: unsupported media import was not blocked');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Unsupported VIDEO attachment'),'unsupported multimedia loss is reported and blocks creation');
+}
+
+echo "Multimedia attachment tests passed\n";
+}
