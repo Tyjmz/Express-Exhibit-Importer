@@ -376,6 +376,36 @@ $orderedHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$blo
 multimediaCheck(strpos($orderedHtml,'synthetic-first-video')<strpos($orderedHtml,'synthetic-second-video'),'multiple external video fallbacks retain source order');
 multimediaCheck(strpos($orderedHtml,'First video caption.')<strpos($orderedHtml,'Second video caption.'),'individual video captions retain source order');
 
+$attachmentless=$videoOnly;
+$attachmentless->html='<h1>Text-only attachment layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div><p>Text-only narrative is preserved.</p></div></div>';
+$attachmentlessPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($attachmentless,'example.omeka.net','/exhibits/show/synthetic/text-only','https://example.omeka.net');
+$attachmentlessPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($attachmentless,$attachmentlessPreview);
+$attachmentlessHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$attachmentlessPlan['blocks']));
+multimediaCheck(str_contains($attachmentlessHtml,'Text-only narrative is preserved.') && !array_filter($attachmentlessPlan['blocks'],fn($block)=>$block['o:layout']==='media'),'text-bearing file-text blocks with empty attachment containers preserve narrative without media resolution');
+$emptyGallery=$videoOnly;
+$emptyGallery->html='<h1>Text-only gallery layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery"><div class="exhibit-items gallery"></div><p>Gallery narrative is preserved.</p></div></div>';
+$emptyGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyGallery,'example.omeka.net','/exhibits/show/synthetic/empty-gallery','https://example.omeka.net');
+$emptyGalleryPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyGallery,$emptyGalleryPreview);
+multimediaCheck(str_contains(implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$emptyGalleryPlan['blocks'])),'Gallery narrative is preserved.'),'empty gallery attachment containers do not require media');
+$emptyPage=$videoOnly;
+$emptyPage->html='<h1>Empty page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div></div></div>';
+$emptyPagePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyPage,'example.omeka.net','/exhibits/show/synthetic/empty','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyPage,$emptyPagePreview);
+    throw new RuntimeException('FAIL: an empty source page was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked');
+}
+$mapLayout=$videoOnly;
+$mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
+$mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapLayout,'example.omeka.net','/exhibits/show/synthetic/map','https://example.omeka.net');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($mapLayout,$mapPreview);
+    throw new RuntimeException('FAIL: unsupported map layout was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-map"; attachment types: video embed)') && str_contains($e->getMessage(),'Unsupported source layout') && str_contains($e->getMessage(),'manually'),'unsupported interactive layouts remain blocked with block, layout, attachment type, and review reason');
+}
+
 [$wrongMimeController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[pdfRecord('image/jpeg')]);
 multimediaFailure(fn()=>multimediaPlan($wrongMimeController),'missing','non-PDF Classic MIME type blocks PDF matching');
 [$wrongLocalController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','image/jpeg']],[$record]);
