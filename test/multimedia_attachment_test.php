@@ -387,6 +387,11 @@ $emptyGallery->html='<h1>Text-only gallery layout</h1><div id="exhibit-blocks"><
 $emptyGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyGallery,'example.omeka.net','/exhibits/show/synthetic/empty-gallery','https://example.omeka.net');
 $emptyGalleryPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyGallery,$emptyGalleryPreview);
 multimediaCheck(str_contains(implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$emptyGalleryPlan['blocks'])),'Gallery narrative is preserved.'),'empty gallery attachment containers do not require media');
+$emptyTrailingBlock=$videoOnly;
+$emptyTrailingBlock->html='<h1>Mixed blocks</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><p>Substantive narrative remains.</p></div><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"></div></div></div>';
+$emptyTrailingPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyTrailingBlock,'example.omeka.net','/exhibits/show/synthetic/empty-trailing','https://example.omeka.net');
+$emptyTrailingPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyTrailingBlock,$emptyTrailingPreview);
+multimediaCheck(count($emptyTrailingPlan['blocks'])===2 && count($emptyTrailingPlan['warnings'])>0 && str_contains(implode(' ',$emptyTrailingPlan['warnings']),'Block 2 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted'),'empty blocks after substantive blocks are omitted with block-specific diagnostics');
 $emptyPage=$videoOnly;
 $emptyPage->html='<h1>Empty page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div></div></div>';
 $emptyPagePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyPage,'example.omeka.net','/exhibits/show/synthetic/empty','https://example.omeka.net');
@@ -394,17 +399,22 @@ try {
     (new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyPage,$emptyPagePreview);
     throw new RuntimeException('FAIL: an empty source page was accepted');
 } catch (RuntimeException $e) {
-    multimediaCheck(str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked');
+    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted') && str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked with explicit omitted-block diagnostics');
 }
 $mapLayout=$videoOnly;
-$mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
+$mapLayout->html='<h1>Map layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-geolocation-map"><iframe title="Interactive map" src="https://archive.org/embed/synthetic-map"></iframe><p>Map narrative remains available for review.</p></div></div>';
 $mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapLayout,'example.omeka.net','/exhibits/show/synthetic/map','https://example.omeka.net');
 try {
     (new ReflectionMethod(IndexController::class,'plan'))->invoke($mapLayout,$mapPreview);
     throw new RuntimeException('FAIL: unsupported map layout was accepted');
 } catch (RuntimeException $e) {
-    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-map"; attachment types: video embed)') && str_contains($e->getMessage(),'Unsupported source layout') && str_contains($e->getMessage(),'manually'),'unsupported interactive layouts remain blocked with block, layout, attachment type, and review reason');
+    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-geolocation-map"; attachment types: video embed)') && str_contains($e->getMessage(),'Interactive map layout is unsupported') && str_contains($e->getMessage(),'manually'),'unsupported interactive layouts remain blocked with block, layout, attachment type, and review reason');
+    multimediaCheck(str_contains($e->getMessage(),'Source scripts, map tiles, and marker icons are not imported'),'unsupported interactive maps explicitly report that scripts, tiles, and icons are excluded');
 }
+$susieGallery=$videoOnly;
+$susieGallery->html='<h1>Gallery extraction</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery "><div class="gallery captions-center"><div class="exhibit-item exhibit-gallery-item"><a href="/exhibits/show/susie-van-kirk/item/214" class="exhibit-item-link"><img src="https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/synthetic.jpg?signature=synthetic-secret" alt=""></a></div><div class="exhibit-item exhibit-gallery-item"><a href="/exhibits/show/susie-van-kirk/item/215" class="exhibit-item-link"><img src="https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/second.jpg" alt=""></a></div></div></div></div>';
+$susieGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($susieGallery,'example.omeka.net','/exhibits/show/synthetic/gallery','https://example.omeka.net');
+multimediaCheck(count($susieGalleryPreview['blocks'][0]['attachments'])===2 && array_column($susieGalleryPreview['blocks'][0]['attachments'],'id')===[214,215] && $susieGalleryPreview['blocks'][0]['settings']===['gallery captions-center'],'Omeka Classic layout-gallery thumbnail anchors are recognized in source order without retaining signed query values');
 
 [$wrongMimeController]=multimediaController([[1901,'https://example.omeka.net/files/original/synthetic-document.pdf','application/pdf']],[pdfRecord('image/jpeg')]);
 multimediaFailure(fn()=>multimediaPlan($wrongMimeController),'missing','non-PDF Classic MIME type blocks PDF matching');
