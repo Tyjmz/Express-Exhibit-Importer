@@ -1,5 +1,10 @@
 <?php
 namespace ExpressExhibitImporter\Controller;
+require_once __DIR__.'/../Service/OperationBudget.php';
+require_once __DIR__.'/../Service/SourceHttpClient.php';
+use ExpressExhibitImporter\Service\OperationBudget;
+use ExpressExhibitImporter\Service\OperationBudgetException;
+use ExpressExhibitImporter\Service\SourceHttpClient;
 use Laminas\Mvc\Controller\AbstractActionController;
 use Laminas\View\Model\ViewModel;
 
@@ -41,9 +46,11 @@ class IndexController extends AbstractActionController
     private $lastMediaResolutions=[];
     private $lastMapResolutions=[];
     private $purifier;
+    private $operationBudget;
     public function __construct($db, $api, $purifier=null) { $this->db = $db; $this->api = $api; $this->purifier = $purifier; }
     public function indexAction()
     {
+        $this->operationBudget=new OperationBudget();
         $this->mediaMetadataCache=[];
         $this->documentCache=[];
         $source = trim((string)$this->params()->fromQuery('source', 'https://rnp.omeka.net'));
@@ -53,6 +60,7 @@ class IndexController extends AbstractActionController
         $navPlan = null; $navSaved = false; $error = null; $matches = []; $exhibits = []; $notes = []; $preview = null;
         $reportedExhibitCount = null;
         try {
+            $this->operationBudget->check();
             if (!preg_match('~^https://([a-z0-9][a-z0-9-]*\.omeka\.net)/?$~iD', $source, $m)) {
                 throw new \RuntimeException('Enter an HTTPS Omeka.net site root (no path or API key).');
             }
@@ -76,6 +84,7 @@ class IndexController extends AbstractActionController
                     $navPlan=$this->navigationPlan($host,$path,$source,$siteId);
                     if ($save) {
                         if (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes' || !hash_equals($navPlan['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Confirmation invalid or navigation changed. Preview again.');
+                        $this->operationBudget->check();
                         if ($navPlan['changed']) $this->api->update('sites',$siteId,['o:navigation'=>$navPlan['navigation']],[],['isPartial'=>true]);
                         $navSaved=true; unset($session->token);
                     }
@@ -94,8 +103,10 @@ class IndexController extends AbstractActionController
                         self::assertBatchReady($batch,(string)$this->params()->fromPost('fingerprint',''));
                         if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating pages.');
                         if ($batch['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_pages')!=='yes') throw new \RuntimeException('Explicitly approve creation of title-only pages for structurally empty source containers.');
+                        if ($batch['requires_media_review'] && $this->params()->fromPost('review_media_fallback')!=='yes') throw new \RuntimeException('Review and explicitly approve every non-exact single-media fallback before creating pages.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
+                            $this->operationBudget->check();
                             $p=$row['plan'];
                             if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$p['slug']])) throw new \RuntimeException('Page conflict during creation.');
                             $page=$this->api->create('site_pages',['o:site'=>['o:id'=>$siteId],'o:title'=>$row['title'],'o:slug'=>$p['slug'],'o:layout'=>'grid','o:layout_data'=>$p['layout_data'],'o:block'=>$p['blocks']])->getContent();
@@ -111,11 +122,13 @@ class IndexController extends AbstractActionController
                 $plan = $this->plan($preview);
                 if ($plan['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating the page.');
                 if ($plan['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_page')!=='yes') throw new \RuntimeException('Explicitly approve creation of a title-only page for the structurally empty source container.');
+                if ($plan['requires_media_review'] && $this->params()->fromPost('review_media_fallback')!=='yes') throw new \RuntimeException('Review and explicitly approve every non-exact single-media fallback before creating the page.');
                 if (!hash_equals($plan['fingerprint'], (string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Source or mapping changed. Preview again.');
                 $site = $this->api->read('sites',(int)$this->params()->fromPost('site_id'))->getContent();
                 if ($site->isPublic()) throw new \RuntimeException('Only private destination sites are allowed in this prototype.');
                 $slug = $plan['slug'];
                 if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id = ? AND slug = ?',[$site->id(),$slug])) throw new \RuntimeException('A page with this slug already exists. No page created.');
+                $this->operationBudget->check();
                 $created = $this->api->create('site_pages',['o:site'=>['o:id'=>$site->id()],'o:title'=>$preview['title'],'o:slug'=>$slug,'o:layout'=>'grid','o:layout_data'=>$plan['layout_data'],'o:block'=>$plan['blocks']])->getContent();
                 unset($session->token);
             } elseif ($mode === 'match') {
@@ -140,7 +153,7 @@ class IndexController extends AbstractActionController
                 try {
                     $plan = $this->plan($preview);
                     foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[] = $site;
-                } catch (SourceRateLimitException $e) { throw $e; }
+                } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e; }
                 catch (\Throwable $e) { $notes[] = 'Creation unavailable: '.$e->getMessage(); }
             } elseif ($mode === 'pages') {
                 $path = (string)$this->params()->fromQuery('exhibit','');
@@ -157,8 +170,14 @@ class IndexController extends AbstractActionController
                 $session->sourceRateLimits=$cooldowns;
             }
             $error=$e->getMessage();
-        } catch (\Throwable $e) { $error = $e instanceof \Doctrine\DBAL\Exception ? 'Mapping lookup failed. Verify Classic Importer is installed and its tables exist.' : $e->getMessage(); }
-        $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','reportedExhibitCount','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved'));
+        } catch (OperationBudgetException $e) {
+            $error=$e->getMessage().' Operation interrupted. '.($batchCreated?'Some pages were created; inspect the batch results before retrying.':'No new page was created. Run a new preflight before retrying.');
+        } catch (\Throwable $e) {
+            $error=$e instanceof \Doctrine\DBAL\Exception ? 'Mapping lookup failed. Verify Classic Importer is installed and its tables exist.' : $e->getMessage();
+            if ($batchCreated) $error.=' Some pages were created; inspect the batch results before retrying.';
+        }
+        $sourceRequestCount=$this->operationBudget->requests();
+        $view=new ViewModel(compact('source','remote','mode','error','matches','exhibits','reportedExhibitCount','notes','preview','sites','plan','created','token','batch','batchCreated','siteId','path','navPlan','navSaved','sourceRequestCount'));
         $view->setTemplate('express-exhibit-importer/admin/index/index'); return $view;
     }
     public function discoverExhibitions($host,$source,$fetchDocument=null)
@@ -171,7 +190,7 @@ class IndexController extends AbstractActionController
             try {
                 $resolvedPath=$path;
                 $doc=$fetchDocument ? $fetchDocument($host,$path) : $this->document($host,$path,$resolvedPath);
-            } catch (SourceRateLimitException $e) { throw $e;
+            } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
             } catch (\Throwable $e) {
                 $networkError=true;
                 $notes[]='Directory request failed for '.$path.': '.$e->getMessage();
@@ -324,8 +343,9 @@ class IndexController extends AbstractActionController
         $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
         $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
         if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Batch requires up to 12 discovered pages, including at least one content page.');
-        $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false; $requiresEmptyPageReview=false;
+        $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false; $requiresEmptyPageReview=false; $requiresMediaReview=false;
         foreach (array_keys($paths) as $p) {
+            $this->operationBudget?->check();
             $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'media_type'=>null,'local_item_id'=>null,'media_resolutions'=>[],'map_resolutions'=>[],'embeds'=>[],'standalone_attachments'=>[],'unsupported_media'=>[]];
             $this->lastMediaResolutions=[];
             $this->lastMapResolutions=[];
@@ -361,10 +381,11 @@ class IndexController extends AbstractActionController
                 } else $plan=$this->plan($preview);
                 $requiresEmbedReview=$requiresEmbedReview || !empty($plan['requires_embed_review']);
                 $requiresEmptyPageReview=$requiresEmptyPageReview || !empty($plan['requires_empty_page_review']);
+                $requiresMediaReview=$requiresMediaReview || !empty($plan['requires_media_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
                 $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['diagnostic_blocks']=self::diagnosticBlocks($plan['blocks']); $row['media_resolutions']=$plan['media_resolutions']??[]; $row['map_resolutions']=$plan['map_resolutions']??[];
-            } catch (SourceRateLimitException $e) { throw $e;
+            } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
             } catch (\Throwable $e) {
                 $row['error']=$e->getMessage();
                 $row['media_resolutions']=$this->lastMediaResolutions;
@@ -388,7 +409,8 @@ class IndexController extends AbstractActionController
             unset($embed);
         }
         unset($row);
-        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>$requiresEmptyPageReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$fingerprintRows,$requiresEmbedReview,$requiresEmptyPageReview],JSON_THROW_ON_ERROR))];
+        $this->operationBudget?->check();
+        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>$requiresEmptyPageReview,'requires_media_review'=>$requiresMediaReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$fingerprintRows,$requiresEmbedReview,$requiresEmptyPageReview,$requiresMediaReview],JSON_THROW_ON_ERROR))];
     }
     private static function assertBatchReady(array $batch,string $fingerprint): void
     {
@@ -461,6 +483,7 @@ class IndexController extends AbstractActionController
         $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'empty_source'=>$emptySource,'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $blockIndex=>$node) {
+            $this->operationBudget?->check();
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
             $b['block_number']=$blockIndex+1;
             $b['truncated']=strlen($doc->saveHTML($node))>100000;
@@ -967,9 +990,10 @@ class IndexController extends AbstractActionController
         $slug=substr($slug,0,100);
         if (!empty($preview['empty_source'])) {
             $warnings[]='The source exhibit-blocks container is structurally empty. Creating this page will preserve only its title and requires explicit administrator approval.';
-            return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>[],'map_resolutions'=>[],'requires_embed_review'=>false,'requires_empty_page_review'=>true,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$warnings,true],JSON_THROW_ON_ERROR))];
+            return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>[],'map_resolutions'=>[],'requires_embed_review'=>false,'requires_empty_page_review'=>true,'requires_media_review'=>false,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$warnings,true],JSON_THROW_ON_ERROR))];
         }
         foreach ($preview['blocks'] as $blockIndex=>$b) {
+            $this->operationBudget?->check();
             try {
             if ($b['truncated']) throw new \RuntimeException('Source block exceeds the supported size limit.');
             if (!preg_match('~\b(layout-file-text|layout-gallery|layout-text|layout-geolocation-map)\b~',$b['layout'],$layout)) {
@@ -1021,6 +1045,7 @@ class IndexController extends AbstractActionController
             }
             $attachments=[];
             foreach ($b['attachments'] as $a) {
+                $this->operationBudget?->check();
                 if ($a['caption']===null) throw new \RuntimeException('Ambiguous caption for '.$a['type'].' attachment'.($a['id']!==null?' on original item '.$a['id']:'').'.');
                 if (($a['type']??'image')==='pdf' && array_key_exists('historical_source',$a) && $a['historical_source']===null) {
                     throw new \RuntimeException('PDF viewer title contains an invalid historical source URL.');
@@ -1042,7 +1067,7 @@ class IndexController extends AbstractActionController
                 }
                 $media=$resolution['media'];
                 $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>$a['caption']];
-                $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
+                $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method'],'verification'=>$resolution['verification']];
                 $this->lastMediaResolutions=$mediaResolutions;
                 if (($a['type']??'image')==='image' && !$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
             }
@@ -1122,7 +1147,7 @@ class IndexController extends AbstractActionController
                 if ($attachments) $blocks[]=$this->gridBlock($mediaBlock,12,'1');
                 if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
             }
-            } catch (SourceRateLimitException $e) { throw $e;
+            } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
             } catch (MediaResolutionException $e) {
                 throw new MediaResolutionException(
                     $this->blockDiagnostic($blockIndex+1,$b,$e->getMessage()),
@@ -1157,9 +1182,12 @@ class IndexController extends AbstractActionController
         $requiresEmbedReview=!empty($preview['embeds']) || $requiresMapReview;
         if (!empty($preview['embeds'])) $warnings[]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
         if ($requiresMapReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing an interactive map location-list fallback.';
+        $requiresMediaReview=(bool)array_filter($mediaResolutions,fn($resolution)=>$resolution['verification']==='fallback');
+        if ($requiresMediaReview) $warnings[]='Non-exact single-media fallback requires separate administrator review and approval.';
         $this->checkPreservedHtml($blocks,$warnings,$context);
         $warnings=array_values(array_unique($warnings));
-        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'map_resolutions'=>$mapResolutions,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>false,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$mapResolutions,$warnings,$requiresEmbedReview],JSON_THROW_ON_ERROR))];
+        $this->operationBudget?->check();
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'map_resolutions'=>$mapResolutions,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>false,'requires_media_review'=>$requiresMediaReview,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$mapResolutions,$warnings,$requiresEmbedReview,$requiresMediaReview],JSON_THROW_ON_ERROR))];
     }
     private function resolveMedia($host,$remoteItemId,$imageUrl,$item)
     {
@@ -1175,11 +1203,11 @@ class IndexController extends AbstractActionController
         }
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
-        } catch (SourceRateLimitException $e) { throw $e;
+        } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         } catch (\RuntimeException|\JsonException $e) {
-            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic Files API unavailable)'];
+            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic Files API unavailable)','verification'=>'fallback'];
             throw new MediaResolutionException('Missing media: Classic Files API metadata is unavailable; multiple local media files cannot be resolved.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         }
         $imageIdentity=self::mediaUrlIdentity($imageUrl,$host);
@@ -1193,7 +1221,7 @@ class IndexController extends AbstractActionController
         }
         if (count($matched)>1) throw new MediaResolutionException('Ambiguous media: multiple Classic file records match this exhibition image.','ambiguous',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         if (!$matched) {
-            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (no matching file metadata)'];
+            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (no matching file metadata)','verification'=>'fallback'];
             throw new MediaResolutionException('Missing media: no Classic file record matches this exhibition image.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         }
         $file=$matched[0];
@@ -1201,7 +1229,7 @@ class IndexController extends AbstractActionController
         if (isset($file['original_filename']) && is_string($file['original_filename'])) $signals[]=['value'=>$file['original_filename'],'filename'=>true];
         $originalUrls=$file['file_urls']['original']??null;
         foreach (self::fileUrlValues($originalUrls) as $url) $signals[]=['value'=>$url,'filename'=>false];
-        if (!$signals && count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic source metadata unavailable)'];
+        if (!$signals && count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic source metadata unavailable)','verification'=>'fallback'];
         $candidate=[];
         foreach ($media as $localMedia) {
             $source=method_exists($localMedia,'source')?(string)$localMedia->source():'';
@@ -1210,7 +1238,7 @@ class IndexController extends AbstractActionController
                 if (!$signal['filename'] && self::mediaUrlIdentity($source,$host)!==null && self::mediaUrlIdentity($source,$host)===self::mediaUrlIdentity($signal['value'],$host)) { $candidate[]=$localMedia; break; }
             }
         }
-        if (count($candidate)===1) return ['media'=>$candidate[0],'method'=>'Exact Classic file source match'];
+        if (count($candidate)===1) return ['media'=>$candidate[0],'method'=>'Exact Classic file source match','verification'=>'exact'];
         $candidateIds=array_map(fn($m)=>(int)$m->id(),count($candidate)?$candidate:$media);
         if (count($candidate)>1) throw new MediaResolutionException('Ambiguous media: the Classic file source matches multiple local media files.','ambiguous',$localItemId,$candidateIds);
         throw new MediaResolutionException('Missing media: the matched Classic file has no source matching a local media file.','missing',$localItemId,$candidateIds);
@@ -1243,7 +1271,7 @@ class IndexController extends AbstractActionController
         if (!$localMatches) throw new MediaResolutionException('Missing PDF media: no existing local PDF source exactly matches this embed URL.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
-        } catch (SourceRateLimitException $e) { throw $e;
+        } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing PDF media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         } catch (\RuntimeException|\JsonException $e) {
@@ -1266,7 +1294,7 @@ class IndexController extends AbstractActionController
         if (!in_array(strtolower((string)($file['mime_type']??'')),['application/pdf','application/x-pdf'],true)) {
             throw new MediaResolutionException('Unsupported PDF media: Classic file metadata does not confirm a PDF MIME type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$pdfMedia),'pdf');
         }
-        return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
+        return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata','verification'=>'exact'];
     }
     private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null)
     {
@@ -1328,7 +1356,7 @@ class IndexController extends AbstractActionController
         if (count($mediaMatches)!==1) throw new \RuntimeException('The exact local PDF media could not be verified on its mapped item.');
         try {
             $remoteFiles=$this->remoteFiles($host,$remoteItemId);
-        } catch (SourceRateLimitException $e) { throw $e;
+        } catch (SourceRateLimitException|OperationBudgetException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing PDF media: the Classic Files API returned a file associated with a different mapped item.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
         } catch (\RuntimeException|\JsonException $e) {
@@ -1351,7 +1379,7 @@ class IndexController extends AbstractActionController
             if (isset($invalidOriginals[$viewerMatches[0]]) || count($viewerIdentities[$viewerMatches[0]])!==1) throw new MediaResolutionException('Ambiguous PDF media: the Classic file has conflicting or invalid original URL identities.','ambiguous',$localItemId,[(int)$candidate['media_id']],'pdf');
             $remoteFile=$remoteFiles[$historicalMatches[0]];
             if (!in_array(strtolower((string)($remoteFile['mime_type']??'')),['application/pdf','application/x-pdf'],true)) throw new MediaResolutionException('Unsupported PDF media: the matching Classic file does not have a PDF MIME type.','missing',$localItemId,[(int)$candidate['media_id']],'pdf');
-            return ['media'=>$mediaMatches[0],'item'=>$item,'remote_item_id'=>$remoteItemId,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original'];
+            return ['media'=>$mediaMatches[0],'item'=>$item,'remote_item_id'=>$remoteItemId,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original','verification'=>'exact'];
         }
         $matched=[];
         foreach ($remoteFiles as $remoteFile) {
@@ -1380,6 +1408,7 @@ class IndexController extends AbstractActionController
             'item'=>$item,
             'remote_item_id'=>$remoteItemId,
             'method'=>'Exact embedded PDF URL match via Classic '.$signalNames,
+            'verification'=>'exact',
         ];
     }
     private function remoteFiles($host,$remoteItemId)
@@ -1406,7 +1435,9 @@ class IndexController extends AbstractActionController
     protected function fileApiPage($host,$path)
     {
         $response=$this->sourceFetch($host,$path);
+        $this->operationBudget?->checkAdditionalMemory(strlen($response['body'])*32);
         $records=json_decode($response['body'],true,512,JSON_THROW_ON_ERROR);
+        $this->operationBudget?->check();
         if (!is_array($records)) throw new \RuntimeException('Classic Files API returned invalid JSON.');
         return $records;
     }
@@ -1965,7 +1996,7 @@ class IndexController extends AbstractActionController
     {
         return self::normalizeExhibitPath($href,$host,$basePath);
     }
-    public static function fetchSource($host,$path,$resolve=null,$request=null)
+    public static function fetchSource($host,$path,$resolve=null,$request=null,?OperationBudget $budget=null)
     {
         if (!preg_match('~^[a-z0-9][a-z0-9-]*\.omeka\.net$~D',$host)) throw new \RuntimeException('Invalid source hostname.');
         $initialPath=parse_url($path,PHP_URL_PATH);
@@ -1982,9 +2013,11 @@ class IndexController extends AbstractActionController
         $current=self::redirectPath($host,$path,'/',$scope,$apiItem);
         $seen=[]; $hops=0;
         while (true) {
+            $budget?->check();
             if (isset($seen[$current])) throw new \RuntimeException('Redirect rejected: redirect loop detected.');
             $seen[$current]=true;
             $ip=$resolve ? $resolve($host) : gethostbyname($host);
+            $budget?->check();
             if (!self::publicAddress($ip)) throw new \RuntimeException('Source request rejected: hostname did not resolve to a public IPv4 address.');
             if (!$request) {
                 $now=hrtime(true);
@@ -1994,10 +2027,18 @@ class IndexController extends AbstractActionController
                 }
                 self::$lastSourceRequestAt=hrtime(true);
             }
-            $response=$request ? $request($host,$current,$ip) : self::sourceRequest($host,$current,$ip);
+            $budget?->beforeRequest();
+            try {
+                $response=$request ? $request($host,$current,$ip) : (new SourceHttpClient())->request($host,$current,$ip,$budget);
+            } catch (SourceRateLimitException $e) { throw $e;
+            } catch (\Throwable $e) {
+                $budget?->check();
+                throw $e;
+            }
             $status=$response['status'];
-            if ($status===200) return ['body'=>$response['body'],'path'=>$current];
             if ($status===429) throw self::rateLimitException($current,$response['retry_after']??null);
+            $budget?->check();
+            if ($status===200) return ['body'=>$response['body'],'path'=>$current];
             if (!in_array($status,[301,302,303,307,308],true)) throw new \RuntimeException('Source request failed (HTTP '.$status.').');
             if ($hops>=5) throw new \RuntimeException('Redirect rejected: maximum of five hops exceeded.');
             if (!isset($response['location']) || !is_string($response['location']) || $response['location']==='') throw new \RuntimeException('Redirect rejected: missing or ambiguous Location header.');
@@ -2091,31 +2132,16 @@ class IndexController extends AbstractActionController
         }
         return isset($params['item']) && $params['item']<=2147483647 ? $params['item'] : null;
     }
-    private static function sourceRequest($host,$path,$ip)
-    {
-        $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $retryAfter=null; $responseStatus=0; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.6',
-            CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$retryAfter,&$responseStatus,&$headerBytes,&$headersTooLarge) {
-                $headerBytes+=strlen($header);
-                if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
-                if (preg_match('~^HTTP/\\S+\\s+(\\d{3})~i',$header,$match)) { $location=null; $retryAfter=null; $responseStatus=(int)$match[1]; }
-                elseif (stripos($header,'Location:')===0) $location=$location===null ? trim(substr($header,9)) : false;
-                elseif (stripos($header,'Retry-After:')===0) $retryAfter=$retryAfter===null ? trim(substr($header,12)) : false;
-                return strlen($header);
-            },
-            CURLOPT_WRITEFUNCTION=>function($ch,$chunk) use (&$body,&$responseStatus) { if ($responseStatus===429 || strlen($body)+strlen($chunk)>2000000) return 0; $body.=$chunk; return strlen($chunk); }]);
-        $ok=curl_exec($ch); $status=curl_getinfo($ch,CURLINFO_RESPONSE_CODE); $err=curl_error($ch); curl_close($ch);
-        if ($status===429 && !$ok) return ['status'=>$status,'body'=>'','location'=>null,'retry_after'=>$headersTooLarge ? null : $retryAfter];
-        if (!$ok) throw new \RuntimeException('Source request failed (HTTP '.$status.'): '.($headersTooLarge?'response headers exceed size limit':$err));
-        return ['status'=>$status,'body'=>$body,'location'=>$location,'retry_after'=>$retryAfter];
-    }
-    protected function sourceFetch($host,$path) { return self::fetchSource($host,$path); }
+    protected function sourceFetch($host,$path) { return self::fetchSource($host,$path,null,null,$this->operationBudget); }
     protected function document($host,$path,&$resolvedPath=null)
     {
         $key=$host.':'.$path;
         if (!array_key_exists($key,$this->documentCache)) $this->documentCache=[$key=>$this->sourceFetch($host,$path)];
         $response=$this->documentCache[$key];
         $resolvedPath=$response['path'];
-        $doc=new \DOMDocument(); $doc->loadHTML($response['body'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING); return $doc;
+        $this->operationBudget?->checkAdditionalMemory(strlen($response['body'])*8);
+        $doc=new \DOMDocument(); $doc->loadHTML($response['body'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        $this->operationBudget?->check();
+        return $doc;
     }
 }

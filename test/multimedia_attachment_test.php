@@ -137,13 +137,14 @@ class TransportBatchActionController extends IndexController {
         public function isPost() { return $this->post; }
     }; }
     protected function sourceFetch($host,$path) {
+        $budget=(new ReflectionProperty(IndexController::class,'operationBudget'))->getValue($this);
         return self::fetchSource($host,$path,fn($host)=>'93.184.216.34',function($host,$path,$ip) {
             $this->requests[]=$path;
             if ($path===$this->rateLimitedPath) return ['status'=>429,'body'=>'','retry_after'=>'120'];
             if (str_starts_with($path,'/api/files?')) return ['status'=>200,'body'=>'[]'];
             if (!isset($this->pages[$path])) throw new RuntimeException('Unexpected synthetic request: '.$path);
             return ['status'=>200,'body'=>$this->pages[$path]];
-        });
+        },$budget);
     }
 }
 class BatchActionApi extends MultimediaApi {
@@ -162,6 +163,14 @@ class BatchActionApi extends MultimediaApi {
         public function id() { return 1; }
         public function title() { return 'Private site'; }
     }; }
+}
+class BudgetBatchActionApi extends BatchActionApi {
+    public $controller;
+    public function create($type,$data) {
+        $result=parent::create($type,$data);
+        (new ReflectionProperty(IndexController::class,'operationBudget'))->setValue($this->controller,new \ExpressExhibitImporter\Service\OperationBudget(0));
+        return $result;
+    }
 }
 class BatchViewRenderer {
     public function escapeHtml($value) { return htmlspecialchars((string)$value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8'); }
@@ -313,7 +322,7 @@ multimediaCheck($protocolRelativePreview['blocks'][0]['attachments'][0]['type']=
 $directMedia=array_values(array_filter($directPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
 multimediaCheck(count($directPreview['blocks'][0]['attachments'])===1 && $directPreview['blocks'][0]['attachments'][0]['id']===null,'direct PDF URL is recognized without an explicit item link');
 multimediaCheck($directMedia[0]['o:attachment'][0]['o:item']['o:id']===700 && $directMedia[0]['o:attachment'][0]['o:media']['o:id']===1903,'historical direct PDF source resolves through mapped existing local media');
-multimediaCheck($directPlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1903,'method'=>'Exact embedded PDF URL match via Classic original_filename'],'direct PDF resolution records source item, local item, media, and exact matching method');
+multimediaCheck($directPlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1903,'method'=>'Exact embedded PDF URL match via Classic original_filename','verification'=>'exact'],'direct PDF resolution records source item, local item, media, and exact matching method');
 multimediaCheck($directController->queries===['/api/files?item=42&page=1&per_page=50'],'PDF resolution uses only the validated source Files API transport and never fetches the external PDF URL');
 multimediaCheck($directMedia[0]['o:attachment'][0]['o:caption']==='Direct PDF caption and attribution.','direct PDF caption remains associated with the native media attachment');
 $directHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$directPlan['blocks']));
@@ -343,7 +352,7 @@ $titleFixture=file_get_contents(__DIR__.'/fixtures/pdf-viewer-historical-title.h
 [$titleController,,$titleDatabase]=directPdfController($viewerPdf,[$titleRow],[['remote_id'=>42]],[$titleRecord],[[1906,$titlePdf,'application/pdf']]);
 [$titlePreview,$titlePlan]=multimediaPlan($titleController,$titleFixture);
 multimediaCheck($titlePreview['blocks'][0]['attachments'][0]['historical_source']===$titlePdf && $titlePreview['blocks'][0]['attachments'][0]['src']===$viewerPdf,'relative viewer extracts the historical title and decoded current PDF identities');
-multimediaCheck($titlePlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1906,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original'],'historical title and current viewer identities select the native local PDF');
+multimediaCheck($titlePlan['media_resolutions'][0]===['type'=>'pdf','remote_item_id'=>42,'local_item_id'=>700,'media_id'=>1906,'method'=>'Exact historical title and viewer URL match via Classic original_filename and file_urls.original','verification'=>'exact'],'historical title and current viewer identities select the native local PDF');
 multimediaCheck($titleController->queries===['/api/files?item=42&page=1&per_page=50'],'title matching queries only the mapped item Files API and never fetches either PDF');
 $mappingQueries=array_values(array_filter($titleDatabase->queries,fn($query)=>str_contains($query[0],'r.item_id = ?')));
 multimediaCheck(count($mappingQueries)===1 && $mappingQueries[0][1]===[700,'https://example.omeka.net/api','https://example.omeka.net/api/','item'],'historical title mapping lookup is restricted to the selected source endpoint and local parent');
@@ -559,6 +568,69 @@ $captionPreviewController->html='<h1>Caption</h1><div id="exhibit-blocks"><div c
 $captionPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($captionPreviewController,'example.omeka.net','/exhibits/show/synthetic/caption','https://example.omeka.net');
 $previewCaption=$captionPreview['blocks'][0]['attachments'][0];
 multimediaCheck(str_contains($previewCaption['caption'],'synthetic-secret') && !str_contains($previewCaption['diagnostic_caption'],'synthetic-secret'),'single-page preview has a redacted diagnostic caption while retaining source content');
+[, $fallbackItem]=multimediaController([[1908,'example.jpg','image/jpeg']]);
+$fallbackApi=new BatchActionApi($fallbackItem);
+$fallbackAction=new BatchActionController(new MultimediaDatabase(),$fallbackApi);
+$fallbackPage='/exhibits/show/synthetic/caption';
+$fallbackAction->pages[$fallbackPage]=$captionPreviewController->html;
+$fallbackAction->input=new BatchActionParams();
+$fallbackAction->input->query=['source'=>'https://example.omeka.net','page'=>$fallbackPage,'mode'=>'preview'];
+$fallbackReview=$fallbackAction->indexAction()->data;
+multimediaCheck($fallbackReview['plan']['requires_media_review'] && $fallbackReview['plan']['media_resolutions'][0]['verification']==='fallback','single-page preflight identifies non-exact media');
+multimediaCheck(str_contains((new BatchViewRenderer())->render($fallbackReview),'name="review_media_fallback"'),'single-page form requires separate fallback approval');
+$fallbackAction->isPost=true;
+$fallbackAction->input->query['mode']='create';
+$fallbackAction->input->post=['site_id'=>1,'token'=>$fallbackReview['token'],'confirm'=>'yes','fingerprint'=>$fallbackReview['plan']['fingerprint']];
+$fallbackDenied=$fallbackAction->indexAction()->data;
+multimediaCheck(str_contains($fallbackDenied['error'],'non-exact single-media fallback') && !$fallbackApi->created,'single-page creation rejects missing fallback approval');
+$fallbackAction->input->post['review_media_fallback']='yes';
+$fallbackCreated=$fallbackAction->indexAction()->data;
+multimediaCheck(!$fallbackCreated['error'] && count($fallbackApi->created)===1,'single-page creation accepts explicit approval after fresh fallback revalidation');
+
+$fallbackBatchApi=new BatchActionApi($fallbackItem);
+$fallbackBatchAction=new BatchActionController(new MultimediaDatabase(),$fallbackBatchApi);
+$fallbackBatchAction->pages=['/exhibits/show/synthetic'=>'<h1>Synthetic</h1><div id="content"><p>Introduction.</p><a href="'.$fallbackPage.'">Caption</a></div>',$fallbackPage=>$captionPreviewController->html];
+$fallbackBatchAction->input=new BatchActionParams();
+$fallbackBatchAction->input->query=['source'=>'https://example.omeka.net','exhibit'=>'/exhibits/show/synthetic','mode'=>'batch','site_id'=>1];
+$fallbackBatchReview=$fallbackBatchAction->indexAction()->data;
+multimediaCheck($fallbackBatchReview['batch']['requires_media_review'] && str_contains((new BatchViewRenderer())->render($fallbackBatchReview),'name="review_media_fallback"'),'batch preflight requires separate fallback approval');
+$fallbackBatchAction->isPost=true;
+$fallbackBatchAction->input->query['mode']='batch-create';
+$fallbackBatchAction->input->post=['site_id'=>1,'token'=>$fallbackBatchReview['token'],'confirm'=>'yes','fingerprint'=>$fallbackBatchReview['batch']['fingerprint']];
+$fallbackBatchDenied=$fallbackBatchAction->indexAction()->data;
+multimediaCheck(str_contains($fallbackBatchDenied['error'],'non-exact single-media fallback') && !$fallbackBatchApi->created,'batch creation rejects missing fallback approval before creating pages');
+$fallbackBatchAction->input->post['review_media_fallback']='yes';
+$fallbackBatchCreated=$fallbackBatchAction->indexAction()->data;
+multimediaCheck(!$fallbackBatchCreated['error'] && count($fallbackBatchApi->created)===2,'batch creation accepts explicit approval after fresh fallback revalidation');
+
+$changedFallbackApi=new BatchActionApi($fallbackItem);
+$changedFallbackAction=new BatchActionController(new MultimediaDatabase(),$changedFallbackApi);
+$changedFallbackAction->pages[$fallbackPage]=$captionPreviewController->html;
+$changedFallbackAction->records=[['id'=>71,'item'=>['id'=>42],'original_filename'=>'example.jpg','file_urls'=>['thumbnail'=>'https://example.omeka.net/files/example.jpg']]];
+$changedFallbackAction->input=new BatchActionParams();
+$changedFallbackAction->input->query=['source'=>'https://example.omeka.net','page'=>$fallbackPage,'mode'=>'preview'];
+$exactReview=$changedFallbackAction->indexAction()->data;
+multimediaCheck(!$exactReview['plan']['requires_media_review'],'exactly matched image does not require fallback approval');
+$changedFallbackAction->records=[];
+$changedFallbackAction->isPost=true;
+$changedFallbackAction->input->query['mode']='create';
+$changedFallbackAction->input->post=['site_id'=>1,'token'=>$exactReview['token'],'confirm'=>'yes','fingerprint'=>$exactReview['plan']['fingerprint'],'review_media_fallback'=>'yes'];
+$changedFallback=$changedFallbackAction->indexAction()->data;
+multimediaCheck(str_contains($changedFallback['error'],'Source or mapping changed') && !$changedFallbackApi->created,'a newly non-exact creation-stage match invalidates prior review even when fallback approval is submitted');
+
+$partialApi=new BudgetBatchActionApi($fallbackItem);
+$partialAction=new BatchActionController(new MultimediaDatabase(),$partialApi);
+$partialApi->controller=$partialAction;
+$partialAction->pages=$fallbackBatchAction->pages;
+$partialAction->input=new BatchActionParams();
+$partialAction->input->query=['source'=>'https://example.omeka.net','exhibit'=>'/exhibits/show/synthetic','mode'=>'batch','site_id'=>1];
+$partialReview=$partialAction->indexAction()->data;
+$partialAction->isPost=true;
+$partialAction->input->query['mode']='batch-create';
+$partialAction->input->post=['site_id'=>1,'token'=>$partialReview['token'],'confirm'=>'yes','fingerprint'=>$partialReview['batch']['fingerprint'],'review_media_fallback'=>'yes'];
+$partial=$partialAction->indexAction()->data;
+multimediaCheck(str_contains($partial['error'],'Operation time budget exhausted') && str_contains($partial['error'],'Some pages were created') && count($partial['batchCreated'])===1 && count($partialApi->created)===1,'budget interruption reports committed pages and stops further creation');
+\Laminas\Session\Container::$values=[];
 [$captionMediaController,$captionItem]=multimediaController([[1,'example.jpg','image/jpeg']]);
 $captionBatch=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi($captionItem));
 $captionBatch->pages['/exhibits/show/synthetic']=$diagnosticBatch->pages['/exhibits/show/synthetic'];
@@ -625,6 +697,7 @@ $transportAction->pages=[
 ];
 $transportReview=$transportAction->indexAction()->data;
 multimediaCheck(!$transportReview['error'] && !$transportReview['batch']['blocked'] && count(array_filter($transportAction->requests,fn($p)=>$p===$transportRoot))===1,'preflight fetches the landing page once and uses its cached response for preview');
+multimediaCheck($transportReview['sourceRequestCount']===count($transportAction->requests),'operation diagnostics count all source requests');
 $transportAction->isPost=true;
 $transportAction->input->query['mode']='batch-create';
 $transportAction->input->post=['site_id'=>1,'token'=>$transportReview['token'],'confirm'=>'yes','fingerprint'=>$transportReview['batch']['fingerprint']];
@@ -637,6 +710,7 @@ $transportAction->rateLimitedPath='/api/files?item=42&page=1&per_page=50';
 $transportAction->requests=[];
 $limited=$transportAction->indexAction()->data;
 multimediaCheck(str_contains($limited['error'],'HTTP 429') && end($transportAction->requests)===$transportAction->rateLimitedPath && !in_array($transportLast,$transportAction->requests,true) && !$transportApi->created,'creation-stage media 429 stops later page requests and creates nothing');
+multimediaCheck($limited['sourceRequestCount']===count($transportAction->requests),'rate-limited request is included in operation diagnostics');
 $limitedHtml=(new BatchViewRenderer())->render($limited);
 multimediaCheck(str_contains($limitedHtml,'role="alert"') && str_contains($limitedHtml,'120 seconds') && !str_contains($limitedHtml,'Create exhibition pages</button>'),'rate limit and retry guidance are prominent without a creation form');
 $transportAction->requests=[];

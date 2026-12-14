@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add cooperative synchronous operation time, source request, and memory-headroom budgets with interruption diagnostics, and extract the bounded HTTP client and budget service. Creation-stage validation remains fresh; batch writes can still be partial. Budget checks cannot preempt all DNS, database, native-memory, or host-level limits.
+- Distinguish exact media verification from the existing non-exact single-media fallback, and require separate administrator approval for fallbacks in both single-page and batch creation. Add synthetic budget, 429, approval, and partial-creation regressions; Omeka runtime verification remains outstanding.
 - Stop source operations on HTTP 429, report Retry-After and retry guidance, enforce future retry times in the current administrator session, and pace source requests without long sleeps. Reuse successful page responses within an operation while retaining fresh creation-stage revalidation and fingerprint checks. Synthetic tests only; Omeka runtime verification remains outstanding.
 - Distinguish newly blocked batch revalidation from a changed fingerprint, show current page errors, and continue to block creation in both cases.
 - Stabilize the batch fingerprint when signing parameters rotate on unsupported HTTPS iframe sources without changing embed validation, administrator review, or fingerprinting of persisted links and content.

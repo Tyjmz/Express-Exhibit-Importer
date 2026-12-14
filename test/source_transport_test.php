@@ -1,7 +1,7 @@
 <?php
 namespace Laminas\Mvc\Controller { class AbstractActionController {} }
 namespace Laminas\View\Model { class ViewModel {} }
-namespace ExpressExhibitImporter\Controller {
+namespace ExpressExhibitImporter\Service {
     $responses=[]; $options=[]; $calls=[];
     function curl_init($url) { return (object)['url'=>$url,'options'=>[],'status'=>0,'error'=>'']; }
     function curl_setopt_array($ch,$options) { $ch->options=$options; return true; }
@@ -25,6 +25,8 @@ namespace {
 require_once __DIR__.'/../src/Controller/IndexController.php';
 use ExpressExhibitImporter\Controller\IndexController;
 use ExpressExhibitImporter\Controller\SourceRateLimitException;
+use ExpressExhibitImporter\Service\OperationBudget;
+use ExpressExhibitImporter\Service\OperationBudgetException;
 function checkTransport($condition,$message) { if (!$condition) throw new RuntimeException('FAIL: '.$message); }
 function expectTransportFailure($responsesToUse,$expected) {
     global $responses;
@@ -97,5 +99,59 @@ catch (SourceRateLimitException $e) { checkTransport($e->retryAt===null && count
 $responses=[['status'=>429,'headers'=>["Retry-After: 10\r\n",str_repeat('x',65537)]]]; $calls=[];
 try { IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34'); throw new RuntimeException('Expected rate limit'); }
 catch (SourceRateLimitException $e) { checkTransport($e->retryAt===null && count($calls)===1,'429 remains fatal when response headers exceed the limit'); }
+
+$budget=new OperationBudget(25,1);
+$responses=[['status'=>200,'body'=>'ok']]; $options=[]; $calls=[];
+IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34',null,$budget);
+checkTransport($budget->requests()===1 && $options[0][CURLOPT_TIMEOUT_MS]<=15000 && $options[0][CURLOPT_CONNECTTIMEOUT_MS]<=8000,'live transport caps timeouts to the operation deadline');
+$budget=new OperationBudget(25,1);
+$budgetCalls=[];
+try {
+    IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34',function($host,$path) use (&$budgetCalls) {
+        $budgetCalls[]=$path;
+        return ['status'=>302,'location'=>'/exhibits/show/example/first'];
+    },$budget);
+    throw new RuntimeException('Expected request budget exhaustion');
+} catch (OperationBudgetException $e) {
+    checkTransport(str_contains($e->getMessage(),'request limit') && count($budgetCalls)===1 && $budget->requests()===1,'redirects consume the shared request budget and stop before another request');
+}
+foreach ([
+    [new OperationBudget(0),'time budget'],
+    [new OperationBudget(25,80,0,0),'memory budget'],
+] as [$exhausted,$expected]) {
+    $budgetCalls=[];
+    try {
+        IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34',function() use (&$budgetCalls) { $budgetCalls[]=true; },$exhausted);
+        throw new RuntimeException('Expected budget exhaustion');
+    } catch (OperationBudgetException $e) {
+        checkTransport(str_contains($e->getMessage(),$expected) && !$budgetCalls,'exhausted time or memory budget prevents source requests');
+    }
+}
+$oldMemoryLimit=ini_get('memory_limit');
+ini_set('memory_limit','64M');
+try {
+    (new OperationBudget(25,80,67108864,PHP_INT_MAX))->check();
+    throw new RuntimeException('Expected reserved memory headroom exhaustion');
+} catch (OperationBudgetException $e) {
+    checkTransport(str_contains($e->getMessage(),'headroom'),'configured PHP memory limit preserves reserved headroom');
+} finally {
+    ini_set('memory_limit',$oldMemoryLimit);
+}
+try {
+    (new OperationBudget(25,80,0,1024))->checkAdditionalMemory(1024);
+    throw new RuntimeException('Expected parsing memory budget exhaustion');
+} catch (OperationBudgetException $e) {
+    checkTransport(str_contains($e->getMessage(),'memory budget'),'estimated parsing allocations are checked before parsing');
+}
+$budget=new OperationBudget(0.01,1);
+try {
+    IndexController::fetchSource('example.omeka.net','/exhibits/show/example',fn($host)=>'93.184.216.34',function() {
+        usleep(30000);
+        return ['status'=>429,'retry_after'=>'120'];
+    },$budget);
+    throw new RuntimeException('Expected rate limit');
+} catch (SourceRateLimitException $e) {
+    checkTransport($e->retryAt!==null && $budget->requests()===1,'429 takes precedence over a budget deadline and preserves cooldown');
+}
 echo "Source transport tests passed\n";
 }

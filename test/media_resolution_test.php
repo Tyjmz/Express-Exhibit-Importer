@@ -59,6 +59,7 @@ class MediaFixtureController extends IndexController {
     public $requests=[];
     public $apiFailure=false;
     public $rateLimited=false;
+    public $budgetLimited=false;
     protected function document($host,$path,&$resolvedPath=null) {
         $resolvedPath=$path;
         $doc=new \DOMDocument();
@@ -68,6 +69,7 @@ class MediaFixtureController extends IndexController {
     protected function fileApiPage($host,$path) {
         $this->requests[]=$path;
         if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
+        if ($this->budgetLimited) throw new \ExpressExhibitImporter\Service\OperationBudgetException('Operation time budget exhausted.');
         if ($this->apiFailure) throw new RuntimeException('Synthetic API failure.');
         if (!array_key_exists($path,$this->pages)) throw new RuntimeException('Unexpected API page '.$path);
         return $this->pages[$path];
@@ -120,6 +122,7 @@ mediaCheck(array_column($mediaBlocks[0]['o:attachment'],'o:media')===[['o:id'=>5
 mediaCheck(array_column($mediaBlocks[0]['o:attachment'],'o:caption')===['First caption','Second caption','Third caption'],'attachment captions remain ordered and unchanged');
 mediaCheck($mediaBlocks[0]['o:data']['layout']==='horizontal' && $mediaBlocks[0]['o:layout_data']['grid_column_span']==='12','gallery layout settings remain intact');
 mediaCheck(count($plan['media_resolutions'])===3 && $plan['media_resolutions'][0]['method']==='Exact Classic file source match','preflight records exact matching method and media IDs');
+mediaCheck(!$plan['requires_media_review'] && $plan['media_resolutions'][0]['verification']==='exact','exact source matches do not require fallback approval');
 $textBlocks=array_values(array_filter($plan['blocks'],fn($b)=>$b['o:layout']==='html'));
 mediaCheck(str_contains($textBlocks[0]['o:data']['html'],'Gallery narrative preserved.'),'gallery narrative remains intact');
 mediaCheck($controller->requests===[$page,$page2],'pagination is bounded and repeated attachment lookups use per-operation metadata cache');
@@ -128,6 +131,14 @@ mediaCheck($controller->requests===[$page,$page2],'pagination is bounded and rep
 $controller->pages[$page]=[];
 $plan=planMedia($controller);
 mediaCheck($plan['media_resolutions'][0]['media_id']===601 && str_contains($plan['media_resolutions'][0]['method'],'Single-media fallback'),'single-media fallback remains available without a file metadata match');
+mediaCheck($plan['requires_media_review'] && $plan['media_resolutions'][0]['verification']==='fallback','unverified single-media selection is explicitly marked for review');
+
+[$budgetController]=mediaController([[601,'https://local.example/only.jpg']]);
+$budgetController->budgetLimited=true;
+try { planMedia($budgetController); throw new RuntimeException('Expected budget exhaustion'); }
+catch (\ExpressExhibitImporter\Service\OperationBudgetException $e) {
+    mediaCheck($budgetController->requests===[$page],'budget exhaustion stops media resolution instead of selecting a single-media fallback');
+}
 
 [$controller]=mediaController([[602,'https://local.example/only.jpg']]);
 $controller->pages[$page]=[['id'=>3002,'item'=>['id'=>42],'file_urls'=>['thumbnail'=>'https://example.omeka.net/files/thumbnails/alpha-derived.jpg']]];
