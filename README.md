@@ -1,4 +1,4 @@
-# Express Exhibit Importer 0.0.9.2
+# Express Exhibit Importer 0.0.9.3
 
 Author: Tyler M. James. License: GPL-3.0-or-later.
 
@@ -12,12 +12,13 @@ Place the module in `modules/ExpressExhibitImporter` within an Omeka S installat
 
 - Discovers exhibitions and candidate page links from public Omeka.net HTML. Exhibition directories are scanned across bounded pagination, relative and absolute exhibition links are accepted within the source host, and duplicate links are removed in document order. Source-reported and successfully discovered counts are displayed, with an incomplete-discovery warning. Discovery remains bounded and heuristic; only HTTPS Omeka.net roots are accepted. Up to five redirects are followed manually, restricted to the same hostname, HTTPS port 443, public IPv4 addresses and the original directory or exhibition. Directory URLs may only use a `page` query parameter; exhibition URLs cannot have queries. Credentials and cookies are not forwarded.
 - Previews extracted text, images, captions, links, layouts, and original-to-local item matches. For each attachment, the importer reads public Classic Files API metadata from the validated source host, matches the exhibition image to `file_urls` while ignoring recognized temporary signature parameters, verifies remote file ownership, then compares the original URL/name to local media sources. Multiple local files are selected only on a unique exact match. A single-media fallback remains for unavailable or nonmatching metadata unless an available record contradicts it. Missing and ambiguous matches block creation; preflight shows the selected matching method/media ID or unresolved candidate IDs and local admin links. API pagination and metadata caching are bounded to one operation. Returned media URLs are comparison data only and are never fetched.
+- Associates sibling captions with individual image occurrences, including repeated item IDs, while blocking uncertain associations. Supported caption and narrative HTML includes paragraphs, lists, emphasis, safe links, and local footnotes; unsupported formatting and removed unsafe content are reported. Fragment destinations are namespaced to reduce ID conflicts. Omeka's own HTML purifier also applies: preflight blocks footnotes if its configuration removes their links or destination IDs. Omeka S 4.1.1's default HTML Purifier configuration disables IDs when purification is enabled, so an administrator must configure it to allow safe IDs before importing such pages; the importer does not change site-wide security settings. Review purifier warnings and the rendered page.
 - Creates individual pages or batches on private sites after confirmation. Batch preflight checks supported pages and duplicate slugs; a batch is limited to 12 pages and is not atomic. Landing-page extraction is paragraph-only. When an exhibition root redirects to a content page, that page is imported once as content rather than as a separate landing page, and serves as the navigation root. Other candidate pages that redirect to a different path block batch creation for manual review. Inspect partial results before retrying; rollback is not available.
 - Previews and can apply experimental nested navigation for existing batch-imported pages on private sites after explicit confirmation. Nested navigation and frontend rendering were verified in the runtime test described below; homepage behavior has not been verified. Check the site navigation editor and homepage manually.
 
 ## Runtime testing
 
-Version 0.0.9.2 exact media resolution and safe redirect handling have automated coverage but have not yet been verified in Omeka Test Center. Runtime verification must confirm the Classic Importer source mappings/media source values and Omeka S page creation behavior; no private API resources or credentials are used.
+Version 0.0.9.3 caption association and rich content preservation, and version 0.0.9.2 exact media resolution and safe redirect handling, have automated coverage but have not yet been verified in Omeka Test Center. Runtime verification must confirm the Classic Importer source mappings/media source values, Omeka S page creation and rendering, caption attribution, footnote links and destinations under the site's HTML purifier settings, and existing navigation behavior. No private API resources or credentials are used.
 
 Version 0.0.9 was successfully runtime-verified against the source directory. The source contained 19 exhibitions: 17 publicly available and two private. The module discovered all 17 public exhibitions and accurately reported the unauthenticated source count. Independent cURL checks confirmed the directory count and HTTP 404 responses for the private exhibitions; the project lead subsequently confirmed their private status in the source administrative dashboard. No discovery bug was demonstrated. The module respects source visibility restrictions and currently supports publicly accessible exhibitions only.
 
@@ -30,6 +31,7 @@ The test also verified duplicate page prevention, recognition of an existing exh
 - Only publicly accessible exhibitions are supported; the module respects source visibility restrictions. Discovery is heuristic, and network or page-layout changes can affect results.
 - Image orientation issues were observed in the local thumbnail-generation environment.
 - Alternative text requires human review.
+- Landing-page extraction is paragraph-only; unsupported formatting, unresolved links, and source layouts require manual review. Footnote fragments outside preserved page content are not imported.
 - Automatic rollback is not yet implemented.
 - Broader pagination, compatibility, regression, security, and accessibility testing remain outstanding.
 

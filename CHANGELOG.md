@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.9.3 (experimental)
+
+- Fixed caption association for multiple image anchors with sibling slide metadata, preserving attachment order, repeated item occurrences, missing captions, and existing gallery behavior while blocking ambiguous captions.
+- Preserve sanitized rich caption and narrative HTML, including paragraphs, attribution, lists, emphasis, safe links, and local footnote fragments. Unsupported or unsafe markup is reported; captions are excluded from narrative output.
+- Namespace referenced fragment IDs and check actual Omeka HTML purification during preflight. Footnotes are blocked if links or destinations would be removed; the default Omeka S HTML Purifier disables IDs when enabled, and must be configured by an administrator to preserve them. No site-wide security settings are changed.
+- Added synthetic regression tests. Omeka S 4.1.1 Test Center verification of page creation, rendering, footnotes, media resolution, and navigation remains outstanding.
+
 ## 0.0.9.2 (experimental)
 
 - Added exact multi-media resolution using the public Classic Files API: exhibition derivatives are matched against file URL metadata with signed query strings ignored, then the original filename/URL is compared with local media source URLs. Remote file parent ownership and local item/media ownership are verified.

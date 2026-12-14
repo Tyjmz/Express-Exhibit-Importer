@@ -25,7 +25,8 @@ class IndexController extends AbstractActionController
     private $api;
     private $mediaMetadataCache=[];
     private $lastMediaResolutions=[];
-    public function __construct($db, $api) { $this->db = $db; $this->api = $api; }
+    private $purifier;
+    public function __construct($db, $api, $purifier=null) { $this->db = $db; $this->api = $api; $this->purifier = $purifier; }
     public function indexAction()
     {
         $this->mediaMetadataCache=[];
@@ -351,7 +352,8 @@ class IndexController extends AbstractActionController
         if (!$root) throw new \RuntimeException('No recognizable content container found; inspect source HTML.');
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
-        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50];
+        $context=$this->textContext($root,$source.$resolvedPath);
+        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $node) {
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[]];
@@ -366,13 +368,16 @@ class IndexController extends AbstractActionController
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
             }
-            foreach ($xp->query('.//a[@href][.//img]',$node) as $anchor) {
+            $anchors=iterator_to_array($xp->query('.//a[@href][.//img]',$node));
+            $captions=$this->attachmentCaptions($xp,$node,$anchors);
+            $b['format_warnings']=[];
+            foreach ($anchors as $index=>$anchor) {
                 $id=$this->itemId($anchor->getAttribute('href'),$host);
-                $container=$anchor->parentNode;
-                $caption=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$container);
                 $images=$xp->query('.//img',$anchor);
+                $caption=$captions[$index];
+                $captionHtml=$caption===null ? null : ($caption===false ? '' : $this->safeText($caption,$context,$b['format_warnings']));
                 foreach ($images as $img) {
-                    $b['attachments'][]=['id'=>$id,'caption'=>$caption->length===0 ? '' : ($caption->length===1 && $images->length===1 && $xp->query('.//a[.//img]',$container)->length===1 ? trim($caption->item(0)->textContent) : null),'alt'=>$img->hasAttribute('alt')?$img->getAttribute('alt'):null,'class'=>$img->getAttribute('class'),'src'=>self::urlWithoutSignedQuery($img->getAttribute('src')),'path'=>parse_url($img->getAttribute('src'),PHP_URL_PATH) ?: ''];
+                    $b['attachments'][]=['id'=>$id,'caption'=>$images->length===1 ? $captionHtml : ($captionHtml==='' ? '' : null),'alt'=>$img->hasAttribute('alt')?$img->getAttribute('alt'):null,'class'=>$img->getAttribute('class'),'src'=>self::urlWithoutSignedQuery($img->getAttribute('src')),'path'=>parse_url($img->getAttribute('src'),PHP_URL_PATH) ?: ''];
                 }
             }
             foreach ($xp->query('.//img',$node) as $img) {
@@ -411,6 +416,7 @@ class IndexController extends AbstractActionController
         if ($preview['truncated'] || $preview['selector'] !== '//*[@id="exhibit-blocks"]' || !$preview['title']) throw new \RuntimeException('Unsupported or incomplete content container.');
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
         $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[];
+        $context=$preview['text_context']??['ids'=>[],'base'=>$preview['resolved_url']];
         foreach ($preview['blocks'] as $b) {
             if ($b['truncated'] || !preg_match('~\b(layout-file-text|layout-gallery|layout-text)\b~',$b['layout'],$layout)) throw new \RuntimeException('Unsupported layout or truncated block.');
             if (count($b['images']) !== count($b['attachments']) || (!$b['attachments'] && $layout[1]!=='layout-text')) throw new \RuntimeException('Unresolved image attachment.');
@@ -423,7 +429,7 @@ class IndexController extends AbstractActionController
                 if ((int)$item->id()!==(int)$matches[0]['item_id']) throw new \RuntimeException('Local item mapping did not resolve to the expected item.');
                 $resolution=$this->resolveMedia($host,(int)$a['id'],$a['src']??'',$item);
                 $media=$resolution['media'];
-                $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>htmlspecialchars($a['caption'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')];
+                $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>$a['caption']];
                 $mediaResolutions[]=['remote_item_id'=>(int)$a['id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
                 $this->lastMediaResolutions=$mediaResolutions;
                 if (!$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
@@ -431,12 +437,16 @@ class IndexController extends AbstractActionController
             $mediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>$layout[1]==='layout-gallery'?'thumbnail':'','thumbnail_type'=>$layout[1]==='layout-gallery'?'square':'large','show_title_option'=>'no_title'],'o:attachment'=>$attachments];
             $doc=new \DOMDocument(); $doc->loadHTML('<?xml encoding="UTF-8">'.$b['html'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
             $xp=new \DOMXPath($doc);
-            foreach (iterator_to_array($xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]')) as $n) $n->parentNode->removeChild($n);
+            foreach (iterator_to_array($xp->query('//a[@href][.//img] | //*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]')) as $n) {
+                if ($n->nodeName==='a' && trim($n->textContent)!=='') $warnings[]='Text inside an image link was removed; review the source.';
+                if ($n->parentNode) $n->parentNode->removeChild($n);
+            }
             $body=$doc->getElementsByTagName('body')->item(0);
             $html='';
             // Rebuild only safe text formatting; no remote attributes or executable HTML.
-            foreach ($body->childNodes as $n) $html.=$this->safeText($n);
-            $hasText=trim(strip_tags($html))!=='';
+            $warnings=array_merge($warnings,$b['format_warnings']??[]);
+            foreach ($body->childNodes as $n) $html.=$this->safeText($n,$context,$warnings);
+            $hasText=trim(strip_tags($html))!=='' || str_contains($html,' id="eei-');
             $textBlock=['o:layout'=>'html','o:data'=>['html'=>$html]];
             $settings=implode(' ',$b['settings']);
             if ($layout[1]==='layout-file-text' && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
@@ -455,9 +465,11 @@ class IndexController extends AbstractActionController
                 if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
             }
         }
+        $this->checkPreservedHtml($blocks,$warnings);
+        $warnings=array_values(array_unique($warnings));
         $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
         $slug=substr($slug,0,100);
-        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions],JSON_THROW_ON_ERROR))];
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$warnings],JSON_THROW_ON_ERROR))];
     }
     private function resolveMedia($host,$remoteItemId,$imageUrl,$item)
     {
@@ -629,20 +641,150 @@ class IndexController extends AbstractActionController
         $block['o:layout_data']=['grid_column_position'=>$position,'grid_column_span'=>(string)$span];
         return $block;
     }
-    private function safeText($n)
+    private function attachmentCaptions(\DOMXPath $xp,\DOMNode $block,array $anchors): array
+    {
+        $query='descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]';
+        $all=iterator_to_array($xp->query($query,$block)); $used=[]; $result=[];
+        foreach ($anchors as $anchor) {
+            $candidate=null;
+            $next=$anchor->nextSibling;
+            while ($next && !($next instanceof \DOMElement)) $next=$next->nextSibling;
+            if ($next && !$xp->query('descendant-or-self::a[.//img]',$next)->length) {
+                $siblings=$xp->query($query,$next);
+                if ($siblings->length>1) { $result[]=null; continue; }
+                if ($siblings->length===1) $candidate=$siblings->item(0);
+            }
+            if (!$candidate) {
+                $parent=$anchor->parentNode;
+                $near=$xp->query($query,$parent);
+                if ($xp->query('.//a[@href][.//img]',$parent)->length===1) {
+                    if ($near->length>1) { $result[]=null; continue; }
+                    if ($near->length===1) $candidate=$near->item(0);
+                }
+            }
+            if ($candidate) {
+                $key=$candidate->getNodePath();
+                if (isset($used[$key])) { $result[]=null; continue; }
+                $used[$key]=true;
+            }
+            $result[]=$candidate ?: false;
+        }
+        foreach ($all as $caption) {
+            if (!isset($used[$caption->getNodePath()])) {
+                if (!$anchors) throw new \RuntimeException('Ambiguous caption without an image attachment.');
+                return array_fill(0,count($anchors),null);
+            }
+        }
+        return $result;
+    }
+    private function textContext(\DOMNode $root,string $base): array
+    {
+        $xp=new \DOMXPath($root->ownerDocument); $references=[]; $destinations=[];
+        foreach ($xp->query('.//a[starts-with(@href,"#")]',$root) as $link) {
+            $id=rawurldecode(substr($link->getAttribute('href'),1));
+            if ($id!=='') $references[$id]=true;
+        }
+        foreach ($xp->query('.//*[@id or (self::a and @name)]',$root) as $node) {
+            $id=$node->getAttribute('id') ?: $node->getAttribute('name');
+            if (isset($references[$id])) $destinations[$id]=($destinations[$id]??0)+1;
+        }
+        $ids=[]; $prefix='eei-'.substr(hash('sha256',$base),0,12).'-';
+        foreach ($references as $id=>$_) {
+            if (($destinations[$id]??0)>1) throw new \RuntimeException('Ambiguous duplicate fragment destination in source content.');
+            if (($destinations[$id]??0)===1 && preg_match('~^[A-Za-z0-9_:.-]{1,128}$~D',$id)) $ids[$id]=$prefix.$id;
+        }
+        return ['base'=>$base,'ids'=>$ids];
+    }
+    private function safeText($n,array $context=[],array &$warnings=[])
     {
         if ($n instanceof \DOMText) return htmlspecialchars($n->nodeValue,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
         if (!$n instanceof \DOMElement) return '';
         $tag=strtolower($n->tagName);
-        if (in_array($tag,['script','style','iframe','object','embed','img','svg','form','nav'],true)) return '';
-        $inner=''; foreach ($n->childNodes as $child) $inner.=$this->safeText($child);
+        if (in_array($tag,['script','style','iframe','object','embed','img','svg','form','nav'],true)) {
+            if ($tag!=='img' && $tag!=='nav') $warnings[]='Unsafe or unsupported '.$tag.' content was removed.';
+            return '';
+        }
+        $inner=''; foreach ($n->childNodes as $child) $inner.=$this->safeText($child,$context,$warnings);
+        $id=$n->getAttribute('id') ?: ($tag==='a' ? $n->getAttribute('name') : '');
+        $idAttr=isset($context['ids'][$id]) ? ' id="'.htmlspecialchars($context['ids'][$id],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"' : '';
+        foreach ($n->attributes as $attr) {
+            $name=strtolower($attr->name);
+            if (in_array($name,['id','name'],true) || ($tag==='a' && $name==='href')) continue;
+            if ($name==='class' && in_array($tag,['div','section','figure','figcaption'],true) && preg_match('~\b(exhibit-block|exhibit-items|gallery|slide-meta|exhibit-item-caption)\b~',$attr->value)) continue;
+            $warnings[]='Formatting or attributes were removed from '.$tag.' content.';
+        }
         if ($tag==='a') {
-            $href=$n->getAttribute('href');
-            if (preg_match('~^https?://~i',$href) && filter_var($href,FILTER_VALIDATE_URL)) return '<a href="'.htmlspecialchars($href,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'">'.$inner.'</a>';
+            $href=$this->safeHref($n->getAttribute('href'),$context);
+            if ($n->hasAttribute('href') && $href===null) $warnings[]='An unsafe or unresolved hyperlink was removed.';
+            if ($href!==null || $idAttr!=='') return '<a'.$idAttr.($href!==null?' href="'.htmlspecialchars($href,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"':'').'>'.$inner.'</a>';
             return $inner;
         }
         if ($tag==='br') return '<br>';
-        return in_array($tag,['p','strong','b','em','i','u','ul','ol','li','blockquote','h2','h3','h4','h5','h6','sup','sub'],true)?'<'.$tag.'>'.$inner.'</'.$tag.'>':$inner;
+        if (in_array($tag,['p','strong','b','em','i','u','ul','ol','li','blockquote','h2','h3','h4','h5','h6','sup','sub'],true)) return '<'.$tag.$idAttr.'>'.$inner.'</'.$tag.'>';
+        if (in_array($tag,['div','span','section','figure','figcaption'],true)) return $idAttr!=='' ? '<'.($tag==='span'?'span':'div').$idAttr.'>'.$inner.'</'.($tag==='span'?'span':'div').'>' : $inner;
+        $warnings[]='Unsupported '.$tag.' formatting was removed.';
+        return $idAttr!=='' ? '<span'.$idAttr.'>'.$inner.'</span>' : $inner;
+    }
+    private function safeHref(string $href,array $context): ?string
+    {
+        if ($href==='' || preg_match('~[\x00-\x20\x7f\\\\]~',$href)) return null;
+        if ($href[0]==='#') {
+            $id=rawurldecode(substr($href,1));
+            return isset($context['ids'][$id]) ? '#'.$context['ids'][$id] : null;
+        }
+        $parts=parse_url($href);
+        if ($parts===false || isset($parts['user']) || isset($parts['pass'])) return null;
+        if (isset($parts['scheme'])) {
+            return in_array(strtolower($parts['scheme']),['http','https'],true) && filter_var($href,FILTER_VALIDATE_URL) ? $href : null;
+        }
+        if (isset($parts['host']) || !isset($context['base'])) return null;
+        $base=parse_url($context['base']);
+        $path=$parts['path']??'';
+        if ($path==='') $path=$base['path']??'/';
+        elseif ($path[0]!=='/') $path=substr($base['path'],0,strrpos($base['path'],'/')+1).$path;
+        $segments=[];
+        foreach (explode('/',$path) as $segment) {
+            if ($segment==='..') array_pop($segments);
+            elseif ($segment!=='' && $segment!=='.') $segments[]=$segment;
+        }
+        $url=$base['scheme'].'://'.$base['host'].'/'.implode('/',$segments);
+        if (isset($parts['query'])) $url.='?'.$parts['query'];
+        if (isset($parts['fragment'])) $url.='#'.$parts['fragment'];
+        return filter_var($url,FILTER_VALIDATE_URL) ? $url : null;
+    }
+    private function checkPreservedHtml(array $blocks,array &$warnings): void
+    {
+        $html=[];
+        foreach ($blocks as $block) {
+            if ($block['o:layout']==='html') $html[]=$block['o:data']['html'];
+            foreach ($block['o:attachment']??[] as $attachment) $html[]=$attachment['o:caption'];
+        }
+        $references=[]; $destinations=[];
+        foreach ($html as $part) {
+            $doc=new \DOMDocument();
+            $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$part.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $xp=new \DOMXPath($doc);
+            foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $a) $references[substr($a->getAttribute('href'),1)]=true;
+            foreach ($xp->query('//*[@id]') as $node) $destinations[$node->getAttribute('id')]=true;
+            if ($this->purifier) {
+                $purified=$this->purifier->purify($part);
+                $after=new \DOMDocument();
+                $after->loadHTML('<?xml encoding="UTF-8"><div>'.$purified.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+                $afterXp=new \DOMXPath($after);
+                foreach ($xp->query('//*[@id]') as $node) {
+                    $id=$node->getAttribute('id'); $found=false;
+                    foreach ($afterXp->query('//*[@id]') as $retained) if ($retained->getAttribute('id')===$id) $found=true;
+                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote destinations; configure it to preserve safe IDs before importing.');
+                }
+                foreach ($xp->query('//a[starts-with(@href,"#eei-")]') as $node) {
+                    $href=$node->getAttribute('href'); $found=false;
+                    foreach ($afterXp->query('//a[@href]') as $retained) if ($retained->getAttribute('href')===$href) $found=true;
+                    if (!$found) throw new \RuntimeException('Omeka HTML purification removes footnote links; review its configuration before importing.');
+                }
+                if ($doc->saveHTML($doc->getElementsByTagName('div')->item(0))!==$after->saveHTML($after->getElementsByTagName('div')->item(0))) $warnings[]='Omeka HTML purification may alter formatting; review the destination page.';
+            }
+        }
+        foreach ($references as $id=>$_) if (!isset($destinations[$id])) throw new \RuntimeException('A footnote destination is outside the preserved content; review the source.');
     }
     private function itemId($href,$host)
     {
