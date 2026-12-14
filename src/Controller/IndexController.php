@@ -75,6 +75,7 @@ class IndexController extends AbstractActionController
                     if ($mode==='batch-create') {
                         if ($batch['blocked'] || !hash_equals($batch['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Preflight blocked or changed. Review again.');
                         if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating pages.');
+                        if ($batch['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_pages')!=='yes') throw new \RuntimeException('Explicitly approve creation of title-only pages for structurally empty source containers.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
                             $p=$row['plan'];
@@ -91,6 +92,7 @@ class IndexController extends AbstractActionController
                 $preview = $this->preview($host,$this->validPage($path),$source);
                 $plan = $this->plan($preview);
                 if ($plan['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating the page.');
+                if ($plan['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_page')!=='yes') throw new \RuntimeException('Explicitly approve creation of a title-only page for the structurally empty source container.');
                 if (!hash_equals($plan['fingerprint'], (string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Source or mapping changed. Preview again.');
                 $site = $this->api->read('sites',(int)$this->params()->fromPost('site_id'))->getContent();
                 if ($site->isPublic()) throw new \RuntimeException('Only private destination sites are allowed in this prototype.');
@@ -295,7 +297,7 @@ class IndexController extends AbstractActionController
         $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
         $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
         if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Batch requires up to 12 discovered pages, including at least one content page.');
-        $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false;
+        $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false; $requiresEmptyPageReview=false;
         foreach (array_keys($paths) as $p) {
             $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'media_type'=>null,'local_item_id'=>null,'media_resolutions'=>[],'map_resolutions'=>[],'embeds'=>[],'standalone_attachments'=>[],'unsupported_media'=>[]];
             $this->lastMediaResolutions=[];
@@ -331,6 +333,7 @@ class IndexController extends AbstractActionController
                     if (!$landingHasText && $landingEmbeds && !count(array_filter($landingEmbeds,fn($embed)=>$embed['valid']))) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
                 } else $plan=$this->plan($preview);
                 $requiresEmbedReview=$requiresEmbedReview || !empty($plan['requires_embed_review']);
+                $requiresEmptyPageReview=$requiresEmptyPageReview || !empty($plan['requires_empty_page_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
                 $slugs[$plan['slug']]=true; $row['plan']=$plan; $row['media_resolutions']=$plan['media_resolutions']??[]; $row['map_resolutions']=$plan['map_resolutions']??[];
@@ -348,7 +351,7 @@ class IndexController extends AbstractActionController
             }
             $rows[]=$row;
         }
-        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows],JSON_THROW_ON_ERROR))];
+        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>$requiresEmptyPageReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows,$requiresEmbedReview,$requiresEmptyPageReview],JSON_THROW_ON_ERROR))];
     }
     private function exhibitionPages($doc,$host,$path,$resolvedPath,$includeRoot)
     {
@@ -376,8 +379,33 @@ class IndexController extends AbstractActionController
         if (!$root) throw new \RuntimeException('No recognizable content container found; inspect source HTML.');
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
+        $emptySource=$selector==='//*[@id="exhibit-blocks"]' && $blocks->length===0;
+        if ($emptySource) {
+            foreach ($root->childNodes as $child) {
+                if ($child instanceof \DOMElement
+                    || $child instanceof \DOMText && preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$child->nodeValue)!=='') {
+                    $emptySource=false;
+                    break;
+                }
+            }
+            if ($emptySource && $xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]')->length) {
+                $emptySource=false;
+            }
+            $content=$xp->query('//*[@id="content"]')->item(0) ?? $xp->query('//body')->item(0);
+            if ($emptySource && $content && $content!==$root) {
+                $contentText=$xp->query('.//text()[not(ancestor-or-self::*[@id="exhibit-blocks"]) and not(ancestor::nav or ancestor::header or ancestor::footer or ancestor::h1)]',$content);
+                foreach ($contentText as $textNode) {
+                    if (preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$textNode->nodeValue)!=='') {
+                        $emptySource=false;
+                        break;
+                    }
+                }
+                $contentSignals=$xp->query('.//*[self::img or self::iframe or self::video or self::audio or self::object or self::embed or self::canvas or self::svg or self::script or self::style or self::ul or self::ol or self::li or self::blockquote or self::table or self::h2 or self::h3 or self::h4 or self::h5 or self::h6][not(ancestor-or-self::*[@id="exhibit-blocks"]) and not(ancestor::nav or ancestor::header or ancestor::footer or ancestor::h1)]',$content);
+                if ($contentSignals->length) $emptySource=false;
+            }
+        }
         $context=$this->textContext($root,$source.$resolvedPath);
-        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'truncated'=>count($blocks)>50,'text_context'=>$context];
+        $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'empty_source'=>$emptySource,'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $blockIndex=>$node) {
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
@@ -858,6 +886,12 @@ class IndexController extends AbstractActionController
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
         $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[]; $mapResolutions=[]; $requiresMapReview=false; $substantiveContent=false;
         $context=$preview['text_context']??['ids'=>[],'base'=>$preview['resolved_url']];
+        $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
+        $slug=substr($slug,0,100);
+        if (!empty($preview['empty_source'])) {
+            $warnings[]='The source exhibit-blocks container is structurally empty. Creating this page will preserve only its title and requires explicit administrator approval.';
+            return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>[],'map_resolutions'=>[],'requires_embed_review'=>false,'requires_empty_page_review'=>true,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$warnings,true],JSON_THROW_ON_ERROR))];
+        }
         foreach ($preview['blocks'] as $blockIndex=>$b) {
             try {
             if ($b['truncated']) throw new \RuntimeException('Source block exceeds the supported size limit.');
@@ -1047,9 +1081,7 @@ class IndexController extends AbstractActionController
         if ($requiresMapReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing an interactive map location-list fallback.';
         $this->checkPreservedHtml($blocks,$warnings,$context);
         $warnings=array_values(array_unique($warnings));
-        $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
-        $slug=substr($slug,0,100);
-        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'map_resolutions'=>$mapResolutions,'requires_embed_review'=>$requiresEmbedReview,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$mapResolutions,$warnings,$requiresEmbedReview],JSON_THROW_ON_ERROR))];
+        return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'map_resolutions'=>$mapResolutions,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>false,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$mapResolutions,$warnings,$requiresEmbedReview],JSON_THROW_ON_ERROR))];
     }
     private function resolveMedia($host,$remoteItemId,$imageUrl,$item)
     {
