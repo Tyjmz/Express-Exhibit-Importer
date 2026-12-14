@@ -4,9 +4,9 @@
 
 - Do not require image/media resolution for text-bearing `layout-file-text` or `layout-gallery` blocks whose attachment containers are empty. Omit completely empty blocks with explicit block-specific diagnostics; pages without substantive content remain blocked.
 - Add block-specific preflight failures that report the source block number, layout classes, detected attachment types, and reason while retaining media-resolution status and candidate IDs.
-- Keep unsupported source layouts, including `layout-geolocation-map`, blocked for explicit administrator review. Map diagnostics state that scripts, tiles, and marker icons are not imported.
-- Add regression coverage for text-only and empty attachment containers, omitted empty blocks, empty-page rejection, gallery thumbnail extraction/order, and block/layout/type diagnostics on unsupported interactive layouts.
-- Omeka S Test Center verification remains outstanding. The runtime report identifies five blocked exhibitions, but representative source HTML for their failing blocks is needed before implementing any map-specific or exhibit-specific conversion.
+- Convert the observed `layout-geolocation-map` literal JSON schema into a reviewed accessible location list without executing source JavaScript. Validate numeric coordinate bounds, unique same-source item references, exact source-specific Classic Importer mappings, and returned local item IDs; reject malformed or ambiguous map structures. Omit scripts, tiles, marker icons, and signed thumbnails, and require explicit administrator review.
+- Add regression coverage for text-only and empty attachment containers, omitted empty blocks, empty-page rejection, gallery thumbnail extraction/order, malformed and ambiguous map data, mapping validation, ordered repeated coordinates, fallback content, and unsupported-layout diagnostics.
+- Omeka S Test Center verification remains outstanding. The provided source excerpts support synthetic regression coverage, but actual page imports, real media mappings and ownership, and the empty Bibliography page structure still require runtime/source verification.
 
 ## 0.0.9.5 (experimental)
 
