@@ -54,5 +54,15 @@ assertTrue($network['network_error'],'network failure is reported');
 assertTrue(count($network['exhibits'])===0,'network failure produces no invented exhibitions');
 assertTrue(count($network['notes'])>=2,'network failure and fallback are documented');
 
+$calls=[];
+try {
+    $controller->discoverExhibitions('example.omeka.net','https://example.omeka.net',function($host,$path) use (&$calls) {
+        $calls[]=$path;
+        throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
+    });
+    throw new RuntimeException('Expected rate limit');
+} catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) {
+    assertTrue($calls===['/exhibits/browse'],'discovery stops without trying its fallback on HTTP 429');
+}
 echo "Exhibition discovery tests passed\n";
 }

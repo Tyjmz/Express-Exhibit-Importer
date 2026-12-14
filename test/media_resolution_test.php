@@ -58,6 +58,7 @@ class MediaFixtureController extends IndexController {
     public $pages=[];
     public $requests=[];
     public $apiFailure=false;
+    public $rateLimited=false;
     protected function document($host,$path,&$resolvedPath=null) {
         $resolvedPath=$path;
         $doc=new \DOMDocument();
@@ -66,6 +67,7 @@ class MediaFixtureController extends IndexController {
     }
     protected function fileApiPage($host,$path) {
         $this->requests[]=$path;
+        if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
         if ($this->apiFailure) throw new RuntimeException('Synthetic API failure.');
         if (!array_key_exists($path,$this->pages)) throw new RuntimeException('Unexpected API page '.$path);
         return $this->pages[$path];
@@ -90,6 +92,13 @@ function planMedia($controller) {
 }
 $page='/api/files?item=42&page=1&per_page=50';
 $page2='/api/files?item=42&page=2&per_page=50';
+
+[$limitedController]=mediaController([[601,'https://local.example/only.jpg']]);
+$limitedController->rateLimited=true;
+try { planMedia($limitedController); throw new RuntimeException('Expected rate limit'); }
+catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) {
+    mediaCheck($limitedController->requests===[$page],'429 blocks single-media fallback and further API requests');
+}
 
 [$controller]=mediaController([
     [501,'https://archive.example.org/historical/alpha-original.tif'],
