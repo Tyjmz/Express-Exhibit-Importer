@@ -393,15 +393,26 @@ class IndexController extends AbstractActionController
             }
             $content=$xp->query('//*[@id="content"]')->item(0) ?? $xp->query('//body')->item(0);
             if ($emptySource && $content && $content!==$root) {
-                $contentText=$xp->query('.//text()[not(ancestor-or-self::*[@id="exhibit-blocks"]) and not(ancestor::nav or ancestor::header or ancestor::footer or ancestor::h1)]',$content);
+                $chrome='ancestor::nav or ancestor::header or ancestor::footer or ancestor::h1 or ancestor::noscript or ancestor::*[@id="exhibit-pages" or @id="exhibit-page-navigation" or @id="exhibit-page-nav" or @id="exhibit-nav-prev" or @id="exhibit-nav-next" or contains(concat(" ",normalize-space(@class)," ")," exhibit-page-nav ") or contains(concat(" ",normalize-space(@class)," ")," exhibit-page-navigation ") or contains(concat(" ",normalize-space(@class)," ")," pagination ") or contains(concat(" ",normalize-space(@class)," ")," skip-link ")]';
+                $norm=static fn($v)=>mb_strtolower(preg_replace('/\s+/u',' ',trim((string)$v)));
+                $pageTitles=array_filter([$norm($title),$norm(preg_split('/\s+[|\x{2013}\x{2014}-]\s+/u',(string)($xp->query('//head/title')->item(0)?->textContent))[0]??'')]);
+                $isPageTitle=static fn($node)=>$node instanceof \DOMElement && $node->tagName==='h2' && in_array($norm($node->textContent),$pageTitles,true);
+                $contentText=$xp->query('.//text()[not(ancestor-or-self::*[@id="exhibit-blocks"]) and not('.$chrome.')]',$content);
                 foreach ($contentText as $textNode) {
                     if (preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$textNode->nodeValue)!=='') {
+                        for ($p=$textNode->parentNode; $p instanceof \DOMElement && $p!==$content && !$isPageTitle($p); $p=$p->parentNode);
+                        if ($p instanceof \DOMElement && $p!==$content) continue;
                         $emptySource=false;
                         break;
                     }
                 }
-                $contentSignals=$xp->query('.//*[self::img or self::iframe or self::video or self::audio or self::object or self::embed or self::canvas or self::svg or self::script or self::style or self::ul or self::ol or self::li or self::blockquote or self::table or self::h2 or self::h3 or self::h4 or self::h5 or self::h6][not(ancestor-or-self::*[@id="exhibit-blocks"]) and not(ancestor::nav or ancestor::header or ancestor::footer or ancestor::h1)]',$content);
-                if ($contentSignals->length) $emptySource=false;
+                $contentSignals=$xp->query('.//*[self::img or self::iframe or self::video or self::audio or self::object or self::embed or self::canvas or self::svg or self::script or self::style or self::ul or self::ol or self::li or self::blockquote or self::table or self::h2 or self::h3 or self::h4 or self::h5 or self::h6][not(ancestor-or-self::*[@id="exhibit-blocks"]) and not('.$chrome.')]',$content);
+                foreach ($contentSignals as $signal) {
+                    if ($isPageTitle($signal)) continue;
+                    if (in_array($signal->tagName,['script','style'],true) && !preg_match('/timeline|knightlab|leaflet|map|embed|iframe|player|viewer|video|audio/i',$signal->textContent.' '.$signal->getAttribute('src'))) continue;
+                    $emptySource=false;
+                    break;
+                }
             }
         }
         $context=$this->textContext($root,$source.$resolvedPath);
