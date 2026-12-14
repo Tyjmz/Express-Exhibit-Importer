@@ -1,0 +1,10 @@
+name: Runtime test branch - do not merge
+on: [push, pull_request]
+jobs:
+  block-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject test-only instrumentation
+        run: |
+          echo "::error::This branch contains offline runtime-test instrumentation. Never merge or release it."
+          exit 1

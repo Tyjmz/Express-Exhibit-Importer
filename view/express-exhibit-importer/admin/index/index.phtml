@@ -1,5 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
+<p role="alert"><strong>OFFLINE RUNTIME TEST ONLY — NEVER RELEASE.</strong> Scenario: <?= $e($runtimeScenario ?? 'unavailable') ?>. Fixture transport only; original-page links are disabled.</p>
 <p>Version 0.0.9.6 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
@@ -10,7 +11,7 @@
 <button name="mode" value="match">Check item mapping</button>
 </form>
 <?php if ($error): ?><p role="alert"><strong>Import stopped:</strong> <?= $e($error) ?></p><?php endif; ?>
-<?php if (isset($sourceRequestCount) && in_array($mode,['discover','pages','preview','create','batch','batch-create','navigation','navigation-save'],true)): ?><p>Source requests in this operation: <?= $e($sourceRequestCount) ?> (maximum 80, including redirects).</p><?php endif; ?>
+<?php if (isset($sourceRequestCount) && in_array($mode,['discover','pages','preview','create','batch','batch-create','navigation','navigation-save'],true)): ?><p>Simulated source requests in this operation: <?= $e($sourceRequestCount) ?> (the test scenario may lower the normal maximum of 80).</p><?php endif; ?>
 <?php if ($mode==='match' && !$error): ?>
 <h2>Mapping results</h2>
 <p><?= count($matches)===1?'One existing item matched.':(count($matches)>1?'Ambiguous match; manual review required.':'No existing item matched.') ?></p>
@@ -24,7 +25,7 @@
 
 <?php if ($preview && !$error): ?>
 <h2><?= $e($preview['title']) ?></h2>
-<p><a href="<?= $e($preview['url']) ?>">View original page</a></p>
+<p>Original page link disabled for offline testing.</p>
 <?php if ($preview['resolved_url']!==$preview['url']): ?><p>Resolved page: <a href="<?= $e($preview['resolved_url']) ?>"><?= $e($preview['resolved_url']) ?></a></p><?php endif; ?>
 <?php if ($preview['embeds']): ?><h3>External embeds require review</h3><p>No source iframe will be imported. Validated TimelineJS and Internet Archive videos use descriptive external links because this importer has no secure native Omeka S rendering block for them. Unsupported content is not preserved.</p><ul><?php foreach ($preview['embeds'] as $embed): ?><li><?= $e($embed['provider']) ?> — <?= $e($embed['title']) ?> — <?= $embed['valid']?'Validated link fallback: '. $e($embed['url']):'Not imported: '.$e($embed['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 <?php foreach ($preview['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
@@ -80,7 +81,7 @@
 <?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the resolved exhibition page; verify completeness. Existing single-page test imports may have different slugs.</p>
 <?php foreach ($batch['rows'] as $row): ?>
 <section>
-<h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a>
+<h3><?= $e($row['title']) ?></h3><p>Original page link disabled for offline testing.</p>
 <?php foreach ($row['embeds']??[] as $embed): ?><p>External embed: <?= $e($embed['provider']) ?> — <?= $embed['valid']?'validated link fallback':'unsupported; content not imported' ?> — <?= $e($embed['title']) ?><?php if (!$embed['valid']): ?> — <?= $e($embed['reason']) ?><?php endif; ?></p><?php endforeach; ?>
 <?php foreach ($row['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
 <?php foreach ($row['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>

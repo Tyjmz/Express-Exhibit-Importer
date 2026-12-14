@@ -4,6 +4,7 @@ namespace Laminas\View\Model { class ViewModel {
     public $data;
     public function __construct($data) { $this->data=$data; }
     public function setTemplate($template) {}
+    public function setVariable($name,$value) { $this->data[$name]=$value; }
 } }
 namespace Laminas\Session { class Container {
     public static $values=[];

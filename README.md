@@ -1,3 +1,7 @@
+# TEST-ONLY BRANCH — DO NOT MERGE OR RELEASE
+
+This branch intentionally replaces the controller factory with a local-only, offline runtime harness. It is not a production module. Without the explicit loopback-only configuration it fails closed. See [Windows runtime testing](test/runtime/README.md). The intentionally failing workflow is an additional warning, not a substitute for branch protection or release review.
+
 # Express Exhibit Importer 0.0.9.6
 
 Author: Tyler M. James. License: GPL-3.0-or-later.
