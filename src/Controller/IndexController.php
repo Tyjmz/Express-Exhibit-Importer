@@ -73,7 +73,7 @@ class IndexController extends AbstractActionController
                     if ($mode==='batch-create' && (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes')) throw new \RuntimeException('Invalid confirmation.');
                     $batch=$this->batchPlan($host,$path,$source,$siteId);
                     if ($mode==='batch-create') {
-                        if ($batch['blocked'] || !hash_equals($batch['fingerprint'],(string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Preflight blocked or changed. Review again.');
+                        self::assertBatchReady($batch,(string)$this->params()->fromPost('fingerprint',''));
                         if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating pages.');
                         if ($batch['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_pages')!=='yes') throw new \RuntimeException('Explicitly approve creation of title-only pages for structurally empty source containers.');
                         unset($session->token);
@@ -351,7 +351,21 @@ class IndexController extends AbstractActionController
             }
             $rows[]=$row;
         }
-        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>$requiresEmptyPageReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$rows,$requiresEmbedReview,$requiresEmptyPageReview],JSON_THROW_ON_ERROR))];
+        $fingerprintRows=$rows;
+        foreach ($fingerprintRows as &$row) {
+            foreach ($row['embeds'] as &$embed) {
+                $embed['source_hash']=$embed['fingerprint_source_hash'];
+                unset($embed['fingerprint_source_hash']);
+            }
+            unset($embed);
+        }
+        unset($row);
+        return ['rows'=>$rows,'blocked'=>$blocked,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>$requiresEmptyPageReview,'fingerprint'=>hash('sha256',json_encode([$siteId,$fingerprintRows,$requiresEmbedReview,$requiresEmptyPageReview],JSON_THROW_ON_ERROR))];
+    }
+    private static function assertBatchReady(array $batch,string $fingerprint): void
+    {
+        if ($batch['blocked']) throw new \RuntimeException('Preflight is now blocked. Review the current page errors below; no pages were created.');
+        if (!hash_equals($batch['fingerprint'],$fingerprint)) throw new \RuntimeException('Preflight changed since your review. Run preflight again; no pages were created.');
     }
     private function exhibitionPages($doc,$host,$path,$resolvedPath,$includeRoot)
     {
@@ -494,6 +508,10 @@ class IndexController extends AbstractActionController
                     $b['attachments'][]=['type'=>'image','id'=>$id,'caption'=>$images->length===1 ? $captionHtml : ($captionHtml==='' ? '' : null),'alt'=>$img->hasAttribute('alt')?$img->getAttribute('alt'):null,'class'=>$img->getAttribute('class'),'src'=>self::urlWithoutSignedQuery($img->getAttribute('src')),'path'=>parse_url($img->getAttribute('src'),PHP_URL_PATH) ?: ''];
                 }
             }
+            foreach ($b['attachments'] as &$attachment) {
+                if ($attachment['caption']!==null) $attachment['diagnostic_caption']=self::diagnosticHtml($attachment['caption']);
+            }
+            unset($attachment);
             foreach ($xp->query('.//img',$node) as $img) {
                 $b['images'][]=['src'=>self::diagnosticUrl($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
             }
@@ -845,6 +863,7 @@ class IndexController extends AbstractActionController
         $src=$iframe->getAttribute('src');
         $result=self::validateEmbedUrl($src);
         $result['source_hash']=hash('sha256',$src);
+        $result['fingerprint_source_hash']=hash('sha256',$result['valid']?$src:self::unsupportedEmbedFingerprintSource($src));
         $title=trim(preg_replace('~[\x00-\x1f\x7f]+~',' ',strip_tags($iframe->getAttribute('title'))));
         $result['title']=$title!==''?substr($title,0,160):match($result['provider']) {
             'Knight Lab TimelineJS'=>'TimelineJS interactive timeline',
@@ -852,6 +871,24 @@ class IndexController extends AbstractActionController
             default=>'External interactive content',
         };
         return $result;
+    }
+    private static function unsupportedEmbedFingerprintSource(string $src): string
+    {
+        $parts=parse_url($src);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || empty($parts['host'])
+            || isset($parts['user']) || isset($parts['pass']) || !isset($parts['query'])
+            || preg_match('~[\x00-\x20\x7f\\\\]~',$src) || preg_match('~%(?![0-9a-fA-F]{2})~',$src)) return $src;
+        $pairs=explode('&',$parts['query']);
+        $keys=array_map(static fn($pair)=>strtolower(rawurldecode(explode('=',$pair,2)[0])),$pairs);
+        $signatures=['signature','x-amz-signature','x-goog-signature'];
+        if (!array_intersect($keys,$signatures)) return $src;
+        $signingKeys=['signature','expires','policy','key-pair-id','awsaccesskeyid','googleaccessid',
+            'x-amz-signature','x-amz-algorithm','x-amz-credential','x-amz-date','x-amz-expires','x-amz-signedheaders','x-amz-security-token',
+            'x-goog-signature','x-goog-algorithm','x-goog-credential','x-goog-date','x-goog-expires','x-goog-signedheaders'];
+        $remaining=[];
+        foreach ($pairs as $i=>$pair) if (!in_array($keys[$i],$signingKeys,true)) $remaining[]=$pair;
+        $queryPos=strpos($src,'?');
+        return substr($src,0,$queryPos).($remaining?'?'.implode('&',$remaining):'').(isset($parts['fragment'])?'#'.$parts['fragment']:'');
     }
     private function iframeFallback(\DOMElement $iframe,array $details=[])
     {
@@ -1447,10 +1484,12 @@ class IndexController extends AbstractActionController
     {
         foreach ($blocks as &$block) {
             if (($block['o:layout']??null)==='html') $block['diagnostic_html']=self::diagnosticHtml((string)($block['o:data']['html']??''));
-            foreach ($block['o:attachment']??[] as &$attachment) {
-                $attachment['diagnostic_caption']=self::diagnosticHtml((string)($attachment['o:caption']??''));
+            if (isset($block['o:attachment'])) {
+                foreach ($block['o:attachment'] as &$attachment) {
+                    $attachment['diagnostic_caption']=self::diagnosticHtml((string)($attachment['o:caption']??''));
+                }
+                unset($attachment);
             }
-            unset($attachment);
         }
         unset($block);
         return $blocks;

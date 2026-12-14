@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Distinguish newly blocked batch revalidation from a changed fingerprint, show current page errors, and continue to block creation in both cases.
+- Stabilize the batch fingerprint when signing parameters rotate on unsupported HTTPS iframe sources without changing embed validation, administrator review, or fingerprinting of persisted links and content.
+- Fix preview and batch caption diagnostics to omit URL queries while retaining the original planned captions.
+- Synthetic controller and rendering regressions cover these cases; institutional and Omeka S runtime verification remain outstanding.
+
 ## 0.0.9.6 (experimental)
 
 - Fix the caption test fixture transformation to preserve its standalone footnote destination with either LF or CRLF line endings; production purification and footnote handling are unchanged.
