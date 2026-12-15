@@ -205,6 +205,58 @@ function multimediaPlan($controller,$html=null) {
 function pdfRecord($mime='application/pdf',$filename='synthetic-document.pdf',$url='https://example.omeka.net/files/original/synthetic-document.pdf',$item=42,$id=901) {
     return ['id'=>$id,'item'=>['id'=>$item],'mime_type'=>$mime,'original_filename'=>$filename,'file_urls'=>['original'=>$url]];
 }
+class ObjectFixtureDatabase extends MultimediaDatabase {
+    public function fetchAllAssociative($sql,$params) {
+        if (str_contains($sql,'remote_type = ?') && !str_contains($sql,'r.item_id = ?')) {
+            return isset($params[3]) && in_array($params[3],[110,109,108],true) ? [['item_id'=>600+$params[3]]] : [];
+        }
+        return parent::fetchAllAssociative($sql,$params);
+    }
+}
+class ObjectFixtureApi {
+    public $items=[];
+    public function read($type,$id) {
+        if ($type!=='items' || !isset($this->items[$id])) throw new RuntimeException('Unexpected local item lookup.');
+        return new MultimediaResponse($this->items[$id]);
+    }
+}
+class ObjectFixtureController extends MultimediaBatchController {
+    public $recordsByItem=[];
+    protected function document($host,$path,&$resolvedPath=null) {
+        if ($this->pages) return parent::document($host,$path,$resolvedPath);
+        $resolvedPath=$path;
+        $doc=new DOMDocument();
+        $doc->loadHTML('<?xml encoding="UTF-8">'.$this->html,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+        return $doc;
+    }
+    protected function fileApiPage($host,$path) {
+        $this->queries[]=$path;
+        if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
+        if (!preg_match('~^/api/files\?item=(\d+)&page=1&per_page=50$~D',$path,$match) || !isset($this->recordsByItem[(int)$match[1]])) throw new RuntimeException('Unexpected synthetic Files API request.');
+        return $this->recordsByItem[(int)$match[1]];
+    }
+}
+function objectFixtureController() {
+    $pdf='https://storage.example.invalid/archive/files/album.pdf';
+    $db=new ObjectFixtureDatabase();
+    $db->localPdfCandidates=[['media_id'=>1903,'item_id'=>700,'source'=>$pdf,'media_type'=>'application/pdf']];
+    $db->pdfMappings=[['remote_id'=>42]];
+    $api=new ObjectFixtureApi();
+    $item=new MultimediaItem(700);
+    $item->setMedia([new MultimediaMedia(1903,$pdf,$item,'application/pdf')]);
+    $api->items[700]=$item;
+    $controller=new ObjectFixtureController($db,$api);
+    $controller->recordsByItem[42]=[pdfRecord('application/pdf',$pdf,$pdf,42,901)];
+    foreach ([110,109,108] as $id) {
+        $item=new MultimediaItem(600+$id);
+        $original='https://example.omeka.net/files/original/'.$id.'.jpg';
+        $item->setMedia([new MultimediaMedia(2000+$id,$original,$item,'image/jpeg')]);
+        $api->items[$item->id()]=$item;
+        $controller->recordsByItem[$id]=[['id'=>3000+$id,'item'=>['id'=>$id],'original_filename'=>$original,'file_urls'=>['original'=>$original,'thumbnail'=>'https://example.omeka.net/files/thumbnails/'.$id.'.jpg']]];
+    }
+    $controller->html=file_get_contents(__DIR__.'/fixtures/pdf-object-gallery.html');
+    return [$controller,$db,$api];
+}
 
 $archive=IndexController::validateEmbedUrl('https://archive.org/embed/synthetic-video-identifier');
 multimediaCheck($archive['valid'] && $archive['provider']==='Internet Archive video','exact Internet Archive video URL validates');
@@ -804,6 +856,135 @@ try {
 } catch (RuntimeException $e) {
     multimediaCheck(str_contains($e->getMessage(),'Unsupported VIDEO attachment'),'unsupported multimedia loss is reported and blocks creation');
 }
+
+[$objectController,$objectDb,$objectApi]=objectFixtureController();
+[$objectPreview,$objectPlan]=multimediaPlan($objectController);
+multimediaCheck($objectPreview['blocks'][0]['attachments'][0]['id']===null && $objectPreview['blocks'][0]['attachments'][0]['type']==='pdf','object PDF is extracted without inferring an item from the gallery');
+multimediaCheck(array_column($objectPlan['media_resolutions'],'remote_item_id')===[42,110,109,108] && array_column($objectPlan['media_resolutions'],'media_id')===[1903,2110,2109,2108],'object PDF and three gallery images resolve to their own verified items and media in order');
+multimediaCheck(array_column($objectPlan['blocks'],'o:layout')===['pageTitle','media','html','media'],'PDF, narrative, and subsequent gallery retain their source order');
+multimediaCheck($objectPlan['blocks'][1]['o:attachment'][0]['o:caption']==='<p>Synthetic album caption.</p>' && array_column($objectPlan['blocks'][3]['o:attachment'],'o:caption')===['First image caption.','Second image caption.','Third image caption.'],'PDF and gallery captions remain associated with their respective media');
+$objectHtml=$objectPlan['blocks'][2]['o:data']['html'];
+multimediaCheck(strpos($objectHtml,'First narrative paragraph.')<strpos($objectHtml,'Second narrative paragraph.') && !preg_match('~<object|<iframe|album\.pdf|SIGNATURE_VALUE~i',$objectHtml),'narrative paragraphs remain ordered without object HTML or signed URLs');
+multimediaCheck(!str_contains(json_encode($objectPreview),'SIGNATURE_VALUE') && !str_contains(json_encode($objectPlan),'SIGNATURE_VALUE'),'object signing parameters are absent from preview and planned output');
+multimediaCheck($objectController->queries===['/api/files?item=42&page=1&per_page=50','/api/files?item=110&page=1&per_page=50','/api/files?item=109&page=1&per_page=50','/api/files?item=108&page=1&per_page=50'],'only source Files API metadata is queried, never the object URL');
+$mappingQueries=array_values(array_filter($objectDb->queries,fn($query)=>str_contains($query[0],'r.item_id = ?')));
+multimediaCheck(count($mappingQueries)===1 && $mappingQueries[0][1]===[700,'https://example.omeka.net/api','https://example.omeka.net/api/','item'],'object PDF parent mapping is scoped to its exact local item and source endpoint');
+
+[$rotatedController]=objectFixtureController();
+$rotatedController->html=str_replace('SIGNATURE_VALUE','ROTATED_SIGNATURE',$rotatedController->html);
+[$rotatedPreview,$rotatedPlan]=multimediaPlan($rotatedController);
+multimediaCheck($rotatedPlan['fingerprint']===$objectPlan['fingerprint'] && !str_contains(json_encode($rotatedPreview),'ROTATED_SIGNATURE'),'rotating object signing parameters leaves the planned fingerprint stable');
+[$objectBatch]=objectFixtureController();
+$objectBatch->pages=[
+    '/exhibits/show/synthetic'=>'<h1>Synthetic exhibit</h1><div id="content"><p>Introduction.</p><a href="/exhibits/show/synthetic/album">Album</a></div>',
+    '/exhibits/show/synthetic/album'=>$objectBatch->html,
+];
+$batchMethod=new ReflectionMethod(IndexController::class,'batchPlan');
+$firstObjectBatch=$batchMethod->invoke($objectBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+$objectBatch->pages['/exhibits/show/synthetic/album']=str_replace('SIGNATURE_VALUE','ROTATED_SIGNATURE',$objectBatch->html);
+$secondObjectBatch=$batchMethod->invoke($objectBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck(!$firstObjectBatch['blocked'] && $firstObjectBatch['fingerprint']===$secondObjectBatch['fingerprint'] && !str_contains(json_encode($secondObjectBatch),'ROTATED_SIGNATURE'),'batch fingerprint and diagnostics ignore rotated object signing parameters');
+[$changedObject]=objectFixtureController();
+$changedObject->html=str_replace('Second narrative paragraph.','Changed narrative paragraph.',$changedObject->html);
+[, $changedObjectPlan]=multimediaPlan($changedObject);
+multimediaCheck($changedObjectPlan['fingerprint']!==$objectPlan['fingerprint'],'object-page fingerprint still changes when preserved content changes');
+[$unsafeObjectCaption]=objectFixtureController();
+$unsafeObjectCaption->html=str_replace('<p>Synthetic album caption.</p>','<p onclick="evil()">Synthetic <strong>album</strong> <a href="javascript:evil()">caption</a><script>evil()</script></p>',$unsafeObjectCaption->html);
+[, $unsafeObjectPlan]=multimediaPlan($unsafeObjectCaption);
+$sanitizedObjectCaption=$unsafeObjectPlan['blocks'][1]['o:attachment'][0]['o:caption'];
+multimediaCheck(str_contains($sanitizedObjectCaption,'<strong>album</strong>') && !preg_match('~onclick|javascript:|script|evil\\(\\)~i',$sanitizedObjectCaption),'object captions use the existing safe HTML sanitizer');
+
+[$missingObjectMapping,$missingObjectDb]=objectFixtureController();
+$missingObjectDb->pdfMappings=[];
+multimediaFailure(fn()=>multimediaPlan($missingObjectMapping),'missing','object PDF requires a source-specific parent mapping');
+multimediaCheck($missingObjectMapping->queries===[],'missing object mapping blocks before any Files API requests');
+[$ambiguousObject,$ambiguousObjectDb]=objectFixtureController();
+$ambiguousObjectDb->localPdfCandidates[]=['media_id'=>1904,'item_id'=>701,'source'=>'https://storage.example.invalid/archive/files/album.pdf','media_type'=>'application/pdf'];
+multimediaFailure(fn()=>multimediaPlan($ambiguousObject),'ambiguous','multiple exact object PDF media matches block import');
+[$ambiguousObjectFile]=objectFixtureController();
+$ambiguousObjectFile->recordsByItem[42][]=pdfRecord('application/pdf','https://storage.example.invalid/archive/files/album.pdf','https://storage.example.invalid/archive/files/album.pdf',42,902);
+multimediaFailure(fn()=>multimediaPlan($ambiguousObjectFile),'ambiguous','multiple exact Classic file matches block object import');
+[$objectWrongMime]=objectFixtureController();
+$objectWrongMime->recordsByItem[42][0]['mime_type']='image/jpeg';
+multimediaFailure(fn()=>multimediaPlan($objectWrongMime),'missing','object PDF requires verified Classic PDF MIME');
+[$objectWrongOwner]=objectFixtureController();
+$objectWrongOwner->recordsByItem[42][0]['item']['id']=110;
+multimediaFailure(fn()=>multimediaPlan($objectWrongOwner),'missing','object PDF requires verified Classic parent ownership');
+[$objectWrongLocalOwner,,$objectOwnerApi]=objectFixtureController();
+$objectOwnerApi->items[700]->setMedia([new MultimediaMedia(1903,'https://storage.example.invalid/archive/files/album.pdf',new MultimediaItem(999),'application/pdf')]);
+try {
+    multimediaPlan($objectWrongLocalOwner);
+    throw new RuntimeException('FAIL: object PDF with wrong local owner was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'ownership'),'object PDF requires verified local media ownership');
+}
+[$objectRateLimited]=objectFixtureController();
+$objectRateLimited->rateLimited=true;
+try {
+    multimediaPlan($objectRateLimited);
+    throw new RuntimeException('FAIL: object PDF rate limit was ignored');
+} catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) {
+    multimediaCheck(count($objectRateLimited->queries)===1,'object PDF preserves rate-limit errors without further source requests');
+}
+foreach ([
+    'mismatched fallback URL'=>fn($html)=>str_replace('href="https://storage.example.invalid/archive/files/album.pdf?Signature=SIGNATURE_VALUE','href="https://storage.example.invalid/archive/files/other.pdf?Signature=SIGNATURE_VALUE',$html),
+    'different fallback signature'=>fn($html)=>str_replace('href="https://storage.example.invalid/archive/files/album.pdf?Signature=SIGNATURE_VALUE','href="https://storage.example.invalid/archive/files/album.pdf?Signature=OTHER',$html),
+    'unsupported object type'=>fn($html)=>str_replace('type="application/pdf"','type="video/mp4"',$html),
+    'missing fallback link'=>fn($html)=>str_replace('<a href="https://storage.example.invalid/archive/files/album.pdf?Signature=SIGNATURE_VALUE&amp;Expires=123">Synthetic album.pdf</a>','',$html),
+    'multiple fallback links'=>fn($html)=>str_replace('Synthetic album.pdf</a>','Synthetic album.pdf</a><a href="https://storage.example.invalid/archive/files/album.pdf?Signature=SIGNATURE_VALUE&amp;Expires=123">Duplicate</a>',$html),
+    'nested active fallback'=>fn($html)=>str_replace('Synthetic album.pdf</a>','<iframe src="https://example.invalid"></iframe></a>',$html),
+    'unsafe PDF URL'=>fn($html)=>str_replace('https://storage.example.invalid/archive/files/album.pdf','http://storage.example.invalid/archive/files/album.pdf',$html),
+] as $label=>$change) {
+    [$rejectedObject]=objectFixtureController();
+    $rejectedObject->html=$change($rejectedObject->html);
+    try {
+        multimediaPlan($rejectedObject);
+        throw new RuntimeException('FAIL: '.$label.' was accepted');
+    } catch (RuntimeException $e) {
+        multimediaCheck(str_contains($e->getMessage(),'Unsupported OBJECT attachment') && !str_contains($e->getMessage(),'SIGNATURE_VALUE') && !str_contains($e->getMessage(),'OTHER'),$label.' is blocked without disclosing signatures');
+    }
+}
+[$privateObject]=objectFixtureController();
+$privateObject->html=str_replace('type="application/pdf"','type="video/mp4" title="https://example.invalid/file?signature=HIDDEN_TITLE"',$privateObject->html);
+$privateObject->html=str_replace('Synthetic album.pdf</a>','https://example.invalid/file?signature=HIDDEN_TEXT</a>',$privateObject->html);
+$privatePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($privateObject,'example.omeka.net','/exhibits/show/synthetic/multimedia','https://example.omeka.net');
+multimediaCheck(!str_contains(json_encode($privatePreview),'SIGNATURE_VALUE') && !str_contains(json_encode($privatePreview),'HIDDEN_TITLE') && !str_contains(json_encode($privatePreview),'HIDDEN_TEXT'),'unsupported object diagnostics omit signed URLs and untrusted fallback content');
+[$objectInCaption]=objectFixtureController();
+$objectInCaption->html=str_replace('First image caption.</figcaption>','First image caption.<object type="application/pdf" data="https://storage.example.invalid/archive/files/album.pdf"><a href="https://storage.example.invalid/archive/files/album.pdf">PDF</a></object></figcaption>',$objectInCaption->html);
+try {
+    multimediaPlan($objectInCaption);
+    throw new RuntimeException('FAIL: object inside a caption was silently discarded');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Unsupported OBJECT attachment'),'objects inside captions remain blocked');
+}
+[$ambiguousCaption]=objectFixtureController();
+$ambiguousCaption->html=str_replace('<p>Synthetic album caption.</p>','<p>Synthetic album caption.</p></div><div class="exhibit-item-caption">Second caption',$ambiguousCaption->html);
+try {
+    multimediaPlan($ambiguousCaption);
+    throw new RuntimeException('FAIL: ambiguous object captions were accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'Ambiguous caption'),'ambiguous object captions block import');
+}
+[$outOfOrderObject]=objectFixtureController();
+$outOfOrderObject->html=str_replace('<div class="exhibit-items left fullsize captions-center">','<p>Text before the object.</p><div class="exhibit-items left fullsize captions-center">',$outOfOrderObject->html);
+try {
+    multimediaPlan($outOfOrderObject);
+    throw new RuntimeException('FAIL: reordered object layout was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'content order cannot be preserved safely'),'an object after narrative in the same block is blocked rather than reordered');
+}
+[$standaloneObject]=objectFixtureController();
+$standaloneObject->html=str_replace('</div>'."\n".'</body>','<object type="image/svg+xml" data="https://example.invalid/a.svg"></object></div>'."\n".'</body>',$standaloneObject->html);
+try {
+    multimediaPlan($standaloneObject);
+    throw new RuntimeException('FAIL: standalone object was ignored');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'outside a recognized content block'),'standalone objects cannot be silently discarded');
+}
+[$landingObject]=objectFixtureController();
+$landingObject->pages=['/exhibits/show/synthetic'=>$landingObject->html.'<a href="/exhibits/show/synthetic/album">Album</a>', '/exhibits/show/synthetic/album'=>'<h1>Album</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Text.</p></div></div>'];
+$landingBatch=$batchMethod->invoke($landingObject,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+multimediaCheck($landingBatch['blocked'] && str_contains($landingBatch['rows'][0]['error'],'cannot preserve PDF object attachments'),'landing-page paragraph extraction cannot silently discard PDF objects');
 
 echo "Multimedia attachment tests passed\n";
 }

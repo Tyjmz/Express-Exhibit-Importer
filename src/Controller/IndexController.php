@@ -336,7 +336,16 @@ class IndexController extends AbstractActionController
                 foreach ($preview['blocks'] as $sourceBlock) array_push($row['unsupported_media'],...($sourceBlock['unsupported_media']??[]));
                 if (rtrim(parse_url($preview['resolved_url'],PHP_URL_PATH),'/')!==$p) throw new \RuntimeException('Page redirects to another candidate path; review the source before importing.');
                 if ($p===$path) {
+                    foreach ($preview['standalone_attachments'] as $attachment) {
+                        if ($attachment['type']==='object') throw new \RuntimeException('Landing-page paragraph extraction cannot preserve object attachments; review the source.');
+                    }
                     foreach ($preview['blocks'] as $blockIndex=>$sourceBlock) {
+                        foreach ($sourceBlock['attachments'] as $attachment) {
+                            if (array_key_exists('object_position_valid',$attachment)) throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$sourceBlock,'Landing-page paragraph extraction cannot preserve PDF object attachments; review the source.'));
+                        }
+                        foreach ($sourceBlock['unsupported_media'] as $media) {
+                            if ($media['type']==='object') throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$sourceBlock,'Landing-page paragraph extraction cannot preserve object attachments; review the source.'));
+                        }
                         if (preg_match('~(?:^|\s)layout-geolocation-map(?:\s|$)~',$sourceBlock['layout'])) {
                             throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$sourceBlock,'Landing-page paragraph extraction cannot preserve interactive map content; import and review this map as a content page.'));
                         }
@@ -492,21 +501,35 @@ class IndexController extends AbstractActionController
                     $iframe->parentNode->replaceChild($previewDoc->createComment('PDF attachment represented by native media'),$iframe);
                 }
             }
+            $previewObjects=iterator_to_array((new \DOMXPath($previewDoc))->query('.//object',$previewNode));
+            foreach ($previewObjects as $object) {
+                if ($object->parentNode) $object->parentNode->replaceChild($previewDoc->createComment('Object content omitted'),$object);
+            }
             $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
             $b['diagnostic_html']=self::diagnosticHtml($b['html']);
-            $b['text']=trim($isMapBlock?$previewNode->textContent:$node->textContent);
+            $b['text']=trim(($isMapBlock || $previewObjects)?$previewNode->textContent:$node->textContent);
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
             }
-            foreach ($xp->query('.//object | .//embed | .//video | .//audio',$node) as $unsupported) {
-                $b['unsupported_media'][]=['type'=>strtolower($unsupported->tagName),'title'=>trim($unsupported->getAttribute('title'))?:'Untitled media'];
+            foreach ($xp->query('.//object[not(ancestor::object)] | .//embed[not(ancestor::object)] | .//video[not(ancestor::object)] | .//audio[not(ancestor::object)]',$node) as $unsupported) {
+                if ($unsupported->tagName==='object'
+                    && !$xp->query('ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$unsupported)->length
+                    && self::describePdfObject($unsupported,$host,$pageUrl)['valid']) continue;
+                $b['unsupported_media'][]=['type'=>strtolower($unsupported->tagName),'title'=>$unsupported->tagName==='object'?'Object attachment':(trim($unsupported->getAttribute('title'))?:'Untitled media')];
             }
-            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img] | .//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
+            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
             $captions=$this->attachmentCaptions($xp,$node,$mediaNodes);
             $b['format_warnings']=[];
             foreach ($mediaNodes as $index=>$mediaNode) {
                 $caption=$captions[$index];
                 $captionHtml=$caption===null ? null : ($caption===false ? '' : $this->safeText($caption,$context,$b['format_warnings']));
+                if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='object') {
+                    $pdf=self::describePdfObject($mediaNode,$host,$pageUrl);
+                    if ($pdf['valid']) {
+                        $b['attachments'][]=['type'=>'pdf','id'=>null,'caption'=>$captionHtml,'alt'=>null,'class'=>'','src'=>$pdf['identity'],'path'=>parse_url($pdf['identity'],PHP_URL_PATH) ?: '', 'object_position_valid'=>$this->pdfObjectPositionValid($mediaNode,$node)];
+                    }
+                    continue;
+                }
                 if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='iframe') {
                     $pdf=self::describePdfEmbed($mediaNode->getAttribute('src'),$host,$pageUrl);
                     if ($pdf['valid']) {
@@ -540,10 +563,10 @@ class IndexController extends AbstractActionController
                 if ($attachment['caption']!==null) $attachment['diagnostic_caption']=self::diagnosticHtml($attachment['caption']);
             }
             unset($attachment);
-            foreach ($xp->query('.//img',$node) as $img) {
+            foreach ($xp->query('.//img[not(ancestor::object)]',$node) as $img) {
                 $b['images'][]=['src'=>self::diagnosticUrl($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
             }
-            foreach ($xp->query('.//a[@href]',$node) as $a) {
+            foreach ($xp->query('.//a[@href][not(ancestor::object)]',$node) as $a) {
                 $href=$a->getAttribute('href');
                 $b['links'][]=['href'=>self::diagnosticUrl($href),'label'=>trim($a->textContent)];
                 if ($id=$this->itemId($href,$host)) $b['items'][$id]=[];
@@ -555,7 +578,7 @@ class IndexController extends AbstractActionController
             unset($matches);
             $result['blocks'][]=$b;
         }
-        foreach ($xp->query('.//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]', $root) as $iframe) {
+        foreach ($xp->query('.//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]', $root) as $iframe) {
             $pageUrl=$source.$resolvedPath;
             $pdf=self::describePdfEmbed($iframe->getAttribute('src'),$host,$pageUrl);
             if ($pdf['valid']) {
@@ -584,7 +607,38 @@ class IndexController extends AbstractActionController
                 if (!$insideBlock) $result['standalone_embeds'][]=$embed;
             }
         }
+        if ($blocks->length) {
+            foreach ($xp->query('.//object[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")])]',$root) as $object) {
+                $result['standalone_attachments'][]=['type'=>'object','title'=>'Object attachment','reason'=>'Object is outside a recognized source block; its content and caption cannot be verified.'];
+            }
+        }
         return $result;
+    }
+    private static function describePdfObject(\DOMElement $object,$host,$pageUrl): array
+    {
+        $invalid=['valid'=>false];
+        if (strtolower(trim($object->getAttribute('type')))!=='application/pdf' || !$object->hasAttribute('data')) return $invalid;
+        $data=$object->getAttribute('data');
+        $anchor=null;
+        foreach ($object->childNodes as $child) {
+            if ($child instanceof \DOMText && trim($child->nodeValue)==='') continue;
+            if (!$child instanceof \DOMElement || strtolower($child->tagName)!=='a' || $anchor!==null || !$child->hasAttribute('href') || $child->getAttribute('href')!==$data) return $invalid;
+            foreach ($child->childNodes as $content) if (!$content instanceof \DOMText) return $invalid;
+            $anchor=$child;
+        }
+        if (!$anchor) return $invalid;
+        return self::describePdfReference($data,$host,$pageUrl);
+    }
+    private function pdfObjectPositionValid(\DOMNode $object,\DOMNode $block): bool
+    {
+        $parent=$object->parentNode;
+        if (!$parent instanceof \DOMElement || !preg_match('~(?:^|\s)exhibit-items(?:\s|$)~',$parent->getAttribute('class'))) return false;
+        for ($current=$object; $current && $current!==$block; $current=$current->parentNode) {
+            for ($previous=$current->previousSibling; $previous; $previous=$previous->previousSibling) {
+                if ($previous instanceof \DOMElement || $previous instanceof \DOMText && trim($previous->nodeValue)!=='') return false;
+            }
+        }
+        return $current===$block;
     }
     public static function validateEmbedUrl($url)
     {
@@ -954,7 +1008,7 @@ class IndexController extends AbstractActionController
     {
         $this->lastMediaResolutions=[];
         $this->lastMapResolutions=[];
-        if (!empty($preview['standalone_attachments'])) throw new \RuntimeException('A PDF attachment is outside a recognized content block; its item and caption cannot be resolved safely.');
+        if (!empty($preview['standalone_attachments'])) throw new \RuntimeException('An object or PDF attachment is outside a recognized content block; its item and caption cannot be resolved safely.');
         $path = $this->validPage(parse_url($preview['url'],PHP_URL_PATH));
         $host=strtolower((string)parse_url($preview['url'],PHP_URL_HOST));
         $sourceRoot=strtolower((string)parse_url($preview['url'],PHP_URL_SCHEME)).'://'.$host;
@@ -984,6 +1038,12 @@ class IndexController extends AbstractActionController
                 }
             }
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
+            foreach ($b['attachments'] as $attachment) {
+                if (array_key_exists('object_position_valid',$attachment)
+                    && (!$attachment['object_position_valid'] || $layout[1]!=='layout-file-text' || count($b['attachments'])!==1 || !empty($b['embeds']))) {
+                    throw new \RuntimeException('PDF object layout or content order cannot be preserved safely.');
+                }
+            }
             foreach ($b['embeds']??[] as $embed) {
                 if (!empty($embed['pdf_candidate'])) {
                     throw new \RuntimeException('Direct PDF recognition failed at '.$embed['pdf_stage'].': '.$embed['reason']);
@@ -1732,7 +1792,7 @@ class IndexController extends AbstractActionController
             $candidate=null;
             $next=$anchor->nextSibling;
             while ($next && !($next instanceof \DOMElement)) $next=$next->nextSibling;
-            if ($next && !$xp->query('descendant-or-self::a[.//img] | descendant-or-self::iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$next)->length) {
+            if ($next && !$xp->query('descendant-or-self::a[.//img][not(ancestor::object)] | descendant-or-self::iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | descendant-or-self::object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$next)->length) {
                 $siblings=$xp->query($query,$next);
                 if ($siblings->length>1) { $result[]=null; continue; }
                 if ($siblings->length===1) $candidate=$siblings->item(0);
@@ -1740,7 +1800,7 @@ class IndexController extends AbstractActionController
             if (!$candidate) {
                 $parent=$anchor->parentNode;
                 $near=$xp->query($query,$parent);
-                if ($xp->query('.//a[@href][.//img] | .//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$parent)->length===1) {
+                if ($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$parent)->length===1) {
                     if ($near->length>1) { $result[]=null; continue; }
                     if ($near->length===1) $candidate=$near->item(0);
                 }
