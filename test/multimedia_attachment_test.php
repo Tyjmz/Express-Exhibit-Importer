@@ -12,6 +12,7 @@ namespace Laminas\Session { class Container {
     public function __set($key,$value) { self::$values[$key]=$value; }
     public function __unset($key) { unset(self::$values[$key]); }
 } }
+namespace Omeka\Module { class Manager { const STATE_ACTIVE='active'; } }
 namespace {
 require_once __DIR__.'/../src/Controller/IndexController.php';
 
@@ -33,13 +34,17 @@ class MultimediaDatabase {
     public $localPdfCandidates=[];
     public $pdfMappings=[];
     public $itemMappings=null;
+    public $itemMappingsById=null;
     public $queries=[];
     public $conflict=false;
     public function fetchAllAssociative($sql,$params) {
         $this->queries[]=[$sql,$params];
         if (str_contains($sql,'FROM media m')) return $this->localPdfCandidates;
         if (str_contains($sql,'r.item_id = ?')) return $this->pdfMappings;
-        if (str_contains($sql,'remote_type = ?')) return $this->itemMappings ?? [['item_id'=>700]];
+        if (str_contains($sql,'remote_type = ?')) {
+            if ($this->itemMappingsById!==null) return $this->itemMappingsById[end($params)]??[];
+            return $this->itemMappings ?? [['item_id'=>700]];
+        }
         return [['item_id'=>700]];
     }
     public function fetchOne($sql,$params) { return $this->conflict ? 42 : false; }
@@ -54,6 +59,10 @@ class MultimediaMedia {
     public function source() { return $this->source; }
     public function item() { return $this->owner; }
     public function mediaType() { return $this->mime; }
+    public function hasThumbnails() { return true; }
+}
+class MissingThumbMedia extends MultimediaMedia {
+    public function hasThumbnails() { return false; }
 }
 class MultimediaItem {
     private $id;
@@ -81,11 +90,30 @@ class MismatchedMapApi {
         return new MultimediaResponse(new MultimediaItem(701));
     }
 }
+class MapFixtureApi {
+    public $items=[];
+    public function read($type,$id) {
+        if ($type!=='items' || !isset($this->items[$id])) throw new RuntimeException('Unexpected local map item lookup.');
+        return new MultimediaResponse($this->items[$id]);
+    }
+}
+class MapFixtureManager {
+    public $state='active';
+    public $version='2.4.1';
+    public $codeVersion='2.4.1';
+    public $installed=true;
+    public function getModule($name) { return $name==='Mapping' && $this->installed ? $this : false; }
+    public function getState() { return $this->state; }
+    public function getDb($key) { return $key==='version' ? $this->version : null; }
+    public function getIni($key) { return $key==='version' ? $this->codeVersion : null; }
+}
 class MultimediaController extends IndexController {
     public $html;
     public $records=[];
+    public $recordsByItem=null;
     public $queries=[];
     public $rateLimited=false;
+    public $apiFailure=false;
     protected function document($host,$path,&$resolvedPath=null) {
         $resolvedPath=$path;
         $doc=new DOMDocument();
@@ -95,6 +123,11 @@ class MultimediaController extends IndexController {
     protected function fileApiPage($host,$path) {
         $this->queries[]=$path;
         if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
+        if ($this->apiFailure) throw new RuntimeException('Synthetic API failure.');
+        if ($this->recordsByItem!==null) {
+            parse_str((string)parse_url($path,PHP_URL_QUERY),$query);
+            return $this->recordsByItem[(int)$query['item']]??[];
+        }
         return $this->records;
     }
 }
@@ -691,17 +724,219 @@ $susieGallery->html='<h1>Gallery extraction</h1><div id="exhibit-blocks"><div cl
 $susieGalleryPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($susieGallery,'example.omeka.net','/exhibits/show/synthetic/gallery','https://example.omeka.net');
 multimediaCheck(count($susieGalleryPreview['blocks'][0]['attachments'])===2 && array_column($susieGalleryPreview['blocks'][0]['attachments'],'id')===[214,215] && $susieGalleryPreview['blocks'][0]['settings']===['gallery captions-center'],'Omeka Classic layout-gallery thumbnail anchors are recognized in source order without retaining signed query values');
 $mapDatabase=new MultimediaDatabase();
-$mapController=new MultimediaController($mapDatabase,new MultimediaApi(new MultimediaItem(700)));
+$mapItem=new MultimediaItem(700);
+$mapItem->setMedia([
+    new MultimediaMedia(701,'https://example.omeka.net/files/original/map-first.jpg',$mapItem,'image/jpeg'),
+    new MultimediaMedia(702,'https://example.omeka.net/files/original/map-second.jpg',$mapItem,'image/jpeg'),
+]);
+$mapController=new MultimediaController($mapDatabase,new MultimediaApi($mapItem),null,new MapFixtureManager());
+$mapController->recordsByItem=[
+    118=>[['id'=>1,'item'=>['id'=>118],'mime_type'=>'image/jpeg','file_urls'=>['thumbnail'=>'https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/synthetic.jpg','original'=>'https://example.omeka.net/files/original/map-first.jpg']]],
+    119=>[['id'=>2,'item'=>['id'=>119],'mime_type'=>'image/jpeg','file_urls'=>['thumbnail'=>'https://d1y502jg6fpugt.cloudfront.net/25395/archive/square_thumbnails/second.jpg','original'=>'https://example.omeka.net/files/original/map-second.jpg']]],
+];
 $mapController->html=file_get_contents(__DIR__.'/fixtures/geolocation-map.html');
 $mapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($mapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');
 multimediaCheck(!isset($mapPreview['blocks'][0]['map_error']) && array_column($mapPreview['blocks'][0]['map_locations'],'item_id')===[118,119],'literal map JSON is decoded without executing scripts and distinct items at identical coordinates remain ordered');
 multimediaCheck(array_column(array_values(array_filter($mapDatabase->queries,fn($query)=>str_contains($query[0],'remote_type = ?'))),1)===[['https://example.omeka.net/api','https://example.omeka.net/api/','item',118],['https://example.omeka.net/api','https://example.omeka.net/api/','item',119]],'map item mappings are queried only against the selected source Classic Importer endpoint');
 multimediaCheck(!str_contains(json_encode($mapPreview),'synthetic-secret') && !str_contains($mapPreview['blocks'][0]['html'],'OmekaMap') && !str_contains($mapPreview['blocks'][0]['html'],'leaflet-container'),'map previews never retain signed thumbnail values, source scripts, or generated Leaflet markup');
 multimediaCheck($mapController->queries===[],'map marker thumbnails are never fetched through the Classic Files API');
+$sevenMarkers=[];
+for ($i=0;$i<7;++$i) {
+    $itemId=201+$i;
+    $coordinate=$i<3?40:38+$i;
+    $href='/exhibits/show/synthetic/item/'.$itemId;
+    $sevenMarkers[]=[
+        'lat'=>$coordinate,
+        'lng'=>-120,
+        'html'=>'<div class="geolocation_balloon"><div class="geolocation_balloon_title"><a class="exhibit-item-link" href="'.$href.'">Synthetic marker '.($i+1).'</a></div><a class="exhibit-item-link" href="'.$href.'"><img src="https://example.omeka.net/files/square_thumbnails/synthetic-'.$itemId.'.jpg" alt=""></a></div>',
+    ];
+}
+foreach (["\n","\r\n"] as $lineEnding) {
+    $sevenMarkerDoc=new DOMDocument();
+    $sevenMarkerDoc->loadHTML('<div><script>'.$lineEnding.'var map_locations = '.json_encode($sevenMarkers,JSON_THROW_ON_ERROR|JSON_HEX_TAG).';'.$lineEnding.'</script></div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+    $sevenMarkerLocations=(new ReflectionMethod(IndexController::class,'parseMapLocations'))->invoke($mapController,$sevenMarkerDoc->getElementsByTagName('div')->item(0),'example.omeka.net');
+    $coordinatePairs=array_map(fn($location)=>$location['lat'].','.$location['lng'],$sevenMarkerLocations);
+    multimediaCheck(array_column($sevenMarkerLocations,'item_id')===[201,202,203,204,205,206,207] && count(array_unique($coordinatePairs))===5 && $coordinatePairs[0]===$coordinatePairs[1] && $coordinatePairs[1]===$coordinatePairs[2],'seven synthetic map markers retain source order and all three occurrences at one of five coordinate pairs');
+}
 $mapPlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($mapController,$mapPreview);
 $mapHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$mapPlan['blocks']));
-multimediaCheck($mapPlan['requires_embed_review'] && array_column($mapPlan['map_resolutions'],'remote_item_id')===[118,119] && array_column($mapPlan['map_resolutions'],'local_item_id')===[700,700],'map fallback requires administrator approval and verifies each source-specific local item mapping');
-multimediaCheck(strpos($mapHtml,'Redwood Park Seminar')<strpos($mapHtml,'Second item at the same location') && str_contains($mapHtml,'Map source narrative remains intact.') && !str_contains($mapHtml,'leaflet-container') && !str_contains($mapHtml,'cloudfront.net') && !str_contains($mapHtml,'iframe'),'accessible map location-list fallback preserves marker and narrative order without importing map code or thumbnails');
+$mapBlocks=array_values(array_filter($mapPlan['blocks'],fn($block)=>$block['o:layout']==='mappingMap'));
+$mapFeatures=json_decode($mapBlocks[0]['o:data']['overlays'][0]['geojson'],true,16,JSON_THROW_ON_ERROR)['features'];
+$mapMedia=array_values(array_filter($mapPlan['blocks'],fn($block)=>$block['o:layout']==='media'))[0];
+multimediaCheck($mapPlan['requires_embed_review'] && array_column($mapPlan['map_resolutions'],'remote_item_id')===[118,119] && array_column($mapPlan['map_resolutions'],'local_item_id')===[700,700],'map requires administrator approval and verifies each source-specific local item mapping');
+multimediaCheck(count($mapBlocks)===1 && array_column(array_column($mapFeatures,'properties'),'title')===['Redwood Park Seminar','Second item at the same location'] && array_column($mapMedia['o:attachment'],'o:media')===[['o:id'=>701],['o:id'=>702]] && str_contains($mapHtml,'Map source narrative remains intact.') && !str_contains(json_encode($mapBlocks),'cloudfront.net'),'native interactive map retains ordered markers and local media without persisting thumbnail URLs');
+function syntheticMapGallery($count,$captionCount,$manager=null,$lineEnding="\n") {
+    $db=new MultimediaDatabase(); $db->itemMappingsById=[];
+    $api=new MapFixtureApi();
+    $controller=new MultimediaController($db,$api,null,$manager??new MapFixtureManager()); $controller->recordsByItem=[];
+    $locations=[]; $gallery=[];
+    for ($i=0;$i<$count;++$i) {
+        $remote=1001+$i; $local=5001+$i; $mediaId=8001+$i;
+        $item=new MultimediaItem($local);
+        $original='https://example.omeka.net/files/original/synthetic-'.$remote.'.jpg';
+        $thumb='https://example.omeka.net/files/square_thumbnails/synthetic-'.$remote.'.jpg';
+        $item->setMedia([new MultimediaMedia($mediaId,$original,$item,'image/jpeg')]);
+        $api->items[$local]=$item;
+        $db->itemMappingsById[$remote]=[['item_id'=>$local]];
+        $controller->recordsByItem[$remote]=[['id'=>9001+$i,'item'=>['id'=>$remote],'mime_type'=>'image/jpeg','file_urls'=>['thumbnail'=>$thumb,'original'=>$original]]];
+        $href='/exhibits/show/synthetic/item/'.$remote;
+        $caption=$i<$captionCount?'<div class="slide-meta"><div class="exhibit-item-caption"><p>Marker caption '.($i+1).'</p></div></div>':'';
+        $locations[]=['lat'=>$i<3?40:38+$i,'lng'=>-120,'html'=>'<div class="geolocation_balloon"><div class="geolocation_balloon_title"><a class="exhibit-item-link" href="'.$href.'">Marker '.($i+1).'</a></div><a class="exhibit-item-link" href="'.$href.'"><img src="'.$thumb.'?Signature=first" alt="Photo '.($i+1).'"></a>'.$caption.'</div>'];
+        $gallery[]='<div class="exhibit-item exhibit-gallery-item"><a href="'.$href.'"><img src="'.$thumb.'?Signature=first" alt="Photo '.($i+1).'"></a><div class="slide-meta"><div class="exhibit-item-caption"><p>Gallery caption '.($i+1).'</p></div></div></div>';
+    }
+    $controller->html='<h1>Synthetic exhibit</h1>'.$lineEnding.'<div id="exhibit-blocks">'.$lineEnding.'<div class="exhibit-block layout-geolocation-map">'.$lineEnding.'<script>'.$lineEnding.'var map_locations = '.json_encode($locations,JSON_THROW_ON_ERROR|JSON_HEX_TAG).';'.$lineEnding.'</script>'.$lineEnding.'<div class="geolocation-map"></div>'.$lineEnding.'</div>'.$lineEnding.'<div class="exhibit-block layout-gallery"><div class="gallery">'.implode($lineEnding,array_reverse($gallery)).'</div></div></div>';
+    return [$controller,$locations,$api];
+}
+foreach ([[32,29],[7,4]] as [$count,$captionCount]) {
+    $lineFingerprint=null;
+    foreach (["\n","\r\n"] as $lineEnding) {
+    [$fixtureController,$fixtureLocations]=syntheticMapGallery($count,$captionCount,null,$lineEnding);
+    $preview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($fixtureController,'example.omeka.net','/exhibits/show/synthetic/page','https://example.omeka.net');
+    $plan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($fixtureController,$preview);
+    if ($lineFingerprint!==null) multimediaCheck($lineFingerprint===$plan['fingerprint'],'LF and CRLF map fixtures produce the same planned content');
+    $lineFingerprint=$plan['fingerprint'];
+    $fixtureMap=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='mappingMap'))[0];
+    [$fixturePhotos,$fixtureGallery]=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='media'));
+    $overlay=$fixtureMap['o:data']['overlays'][0];
+    $features=json_decode($overlay['geojson'],true,16,JSON_THROW_ON_ERROR)['features'];
+    $expectedMedia=range(8001,8000+$count);
+    multimediaCheck(array_column(array_column($fixturePhotos['o:attachment'],'o:media'),'o:id')===$expectedMedia && array_column(array_column($fixtureGallery['o:attachment'],'o:media'),'o:id')===array_reverse($expectedMedia),'map photographs and gallery retain independent media order');
+    multimediaCheck(count($features)===$count && count(array_unique(array_map(fn($feature)=>implode(',',$feature['geometry']['coordinates']),$features)))===$count-2,'all GeoJSON marker occurrences and overlapping coordinates are preserved');
+    multimediaCheck($overlay['type']==='geojson' && $overlay['open'] && $fixtureMap['o:data']['bounds']==='-120,40,-120,'.(37+$count) && empty($fixtureMap['o:attachment']),'native Mapping receives an open page-local overlay with bounds and no shared feature attachments');
+    multimediaCheck(count(array_filter(array_column($fixturePhotos['o:attachment'],'o:caption'),fn($caption)=>str_contains($caption,'Marker caption')))===$captionCount && count(array_filter(array_column($fixtureGallery['o:attachment'],'o:caption')))===$count && $features[$captionCount]['properties']['caption']==='','marker and gallery captions are independently preserved, including markers without captions');
+    $list=array_values(array_filter($plan['blocks'],fn($block)=>$block['o:layout']==='html' && str_contains($block['o:data']['html'],'Locations in source order')))[0]['o:data']['html'];
+    multimediaCheck(substr_count($list,'<li>')===$count && str_contains($list,'requires the Mapping module') && $fixturePhotos['o:data']['layout']==='' && $fixturePhotos['o:data']['show_title_option']==='item_title','an accessible ordered fallback and native local item links accompany every map');
+    multimediaCheck(count($fixtureController->queries)===$count,'marker and gallery reuse one Classic Files API request per item');
+    multimediaCheck(!str_contains(json_encode($plan),'Signature=') && !str_contains(json_encode($plan),'square_thumbnails'),'signed source thumbnail URLs are never stored in the plan');
+    $fixtureController->html=str_replace('Signature=first','Signature=rotated',$fixtureController->html);
+    $rotated=(new ReflectionMethod(IndexController::class,'preview'))->invoke($fixtureController,'example.omeka.net','/exhibits/show/synthetic/page','https://example.omeka.net');
+    multimediaCheck((new ReflectionMethod(IndexController::class,'plan'))->invoke($fixtureController,$rotated)['fingerprint']===$plan['fingerprint'],'rotating signed query values do not change the map fingerprint');
+    }
+}
+$manager=new MapFixtureManager();
+[$fallbackController]=syntheticMapGallery(7,4,$manager);
+$activePlan=syntheticMapPlan($fallbackController);
+$manager->state='not_active';
+$fallbackPlan=syntheticMapPlan($fallbackController);
+$fallbackHtml=implode('',array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$fallbackPlan['blocks']));
+multimediaCheck(!array_filter($fallbackPlan['blocks'],fn($block)=>$block['o:layout']==='mappingMap') && str_contains($fallbackHtml,'Interactive map unavailable during import') && substr_count($fallbackHtml,'<li>')===7 && $activePlan['fingerprint']!==$fallbackPlan['fingerprint'],'inactive Mapping yields a disclosed static fallback and changes the creation fingerprint');
+$manager->state='active'; $manager->version='2.4.0';
+multimediaCheck(!array_filter(syntheticMapPlan($fallbackController)['blocks'],fn($block)=>$block['o:layout']==='mappingMap'),'unverified Mapping versions use the static fallback');
+$manager->version='2.4.1'; $manager->codeVersion='2.4.0';
+multimediaCheck(!array_filter(syntheticMapPlan($fallbackController)['blocks'],fn($block)=>$block['o:layout']==='mappingMap'),'mismatched installed and code versions use the static fallback');
+$manager->installed=false;
+multimediaCheck(!array_filter(syntheticMapPlan($fallbackController)['blocks'],fn($block)=>$block['o:layout']==='mappingMap'),'missing Mapping uses the static fallback');
+$actionMapItem=new MultimediaItem(700);
+$actionMapItem->setMedia([
+    new MultimediaMedia(701,'https://example.omeka.net/files/original/map-first.jpg',$actionMapItem,'image/jpeg'),
+    new MultimediaMedia(702,'https://example.omeka.net/files/original/map-second.jpg',$actionMapItem,'image/jpeg'),
+]);
+$actionMapApi=new BatchActionApi($actionMapItem);
+$actionMapManager=new MapFixtureManager();
+$actionMap=new BatchActionController(new MultimediaDatabase(),$actionMapApi,null,$actionMapManager);
+$actionMap->recordsByItem=$mapController->recordsByItem;
+$actionMap->pages['/exhibits/show/synthetic/map']=$mapController->html;
+$actionMap->input=new BatchActionParams();
+$actionMap->input->query=['source'=>'https://example.omeka.net','page'=>'/exhibits/show/synthetic/map','mode'=>'preview'];
+$mapReview=$actionMap->indexAction()->data;
+multimediaCheck(!$mapReview['error'] && $mapReview['plan'] && $mapReview['plan']['requires_embed_review'],'native map preflight is available for explicit review');
+$actionMap->isPost=true;
+$actionMap->input->query['mode']='create';
+$actionMap->input->post=['site_id'=>1,'token'=>$mapReview['token'],'confirm'=>'yes','review_embeds'=>'yes','fingerprint'=>$mapReview['plan']['fingerprint']];
+$actionMapManager->state='not_active';
+$changedMap=$actionMap->indexAction()->data;
+multimediaCheck(str_contains($changedMap['error'],'Source or mapping changed') && !$actionMapApi->created,'a Mapping state change blocks creation until a new review');
+$actionMapManager->state='active';
+$actionMapItem->setMedia([
+    new MultimediaMedia(799,'https://example.omeka.net/files/original/map-first.jpg',$actionMapItem,'image/jpeg'),
+    new MultimediaMedia(702,'https://example.omeka.net/files/original/map-second.jpg',$actionMapItem,'image/jpeg'),
+]);
+$changedMapMedia=$actionMap->indexAction()->data;
+multimediaCheck(str_contains($changedMapMedia['error'],'Source or mapping changed') && !$actionMapApi->created,'a changed verified map photograph blocks creation until a new review');
+$actionMapItem->setMedia([
+    new MultimediaMedia(701,'https://example.omeka.net/files/original/map-first.jpg',$actionMapItem,'image/jpeg'),
+    new MultimediaMedia(702,'https://example.omeka.net/files/original/map-second.jpg',$actionMapItem,'image/jpeg'),
+]);
+$actionMap->rateLimited=true;
+$rateLimitedMap=$actionMap->indexAction()->data;
+multimediaCheck(str_contains($rateLimitedMap['error'],'HTTP 429') && !$actionMapApi->created,'map creation revalidation stops on HTTP 429');
+$actionMap->rateLimited=false;
+$createdMap=$actionMap->indexAction()->data;
+multimediaCheck(!$createdMap['error'] && count($actionMapApi->created)===1 && count(array_filter($actionMapApi->created[0]['o:block'],fn($block)=>$block['o:layout']==='mappingMap'))===1,'reviewed map creation writes native page blocks without changing shared items');
+function syntheticMapPlan($controller) {
+    $preview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($controller,'example.omeka.net','/exhibits/show/synthetic/page','https://example.omeka.net');
+    return (new ReflectionMethod(IndexController::class,'plan'))->invoke($controller,$preview);
+}
+[$missingFixture]=syntheticMapGallery(7,4);
+$missingFixture->recordsByItem[1001]=[];
+multimediaFailure(fn()=>syntheticMapPlan($missingFixture),'missing','a map marker with no exact Classic file is blocked');
+[$ambiguousFixture]=syntheticMapGallery(7,4);
+$duplicate=$ambiguousFixture->recordsByItem[1001][0]; $duplicate['id']=9999;
+$ambiguousFixture->recordsByItem[1001][]=$duplicate;
+multimediaFailure(fn()=>syntheticMapPlan($ambiguousFixture),'ambiguous','multiple Classic thumbnail matches are blocked');
+[$badOwnerFixture]=syntheticMapGallery(7,4);
+$badOwnerFixture->recordsByItem[1001][0]['item']['id']=9999;
+multimediaFailure(fn()=>syntheticMapPlan($badOwnerFixture),'missing','Classic file ownership must match the source item');
+[$badMimeFixture]=syntheticMapGallery(7,4);
+$badMimeFixture->recordsByItem[1001][0]['mime_type']='application/pdf';
+multimediaFailure(fn()=>syntheticMapPlan($badMimeFixture),'missing','non-image map media is blocked');
+[$unavailableFixture]=syntheticMapGallery(7,4); $unavailableFixture->apiFailure=true;
+multimediaFailure(fn()=>syntheticMapPlan($unavailableFixture),'missing','unavailable Classic metadata cannot use a map media fallback');
+[$filenameFixture,,$filenameApi]=syntheticMapGallery(7,4);
+$filenameItem=$filenameApi->items[5001];
+$filenameItem->setMedia([new MultimediaMedia(8001,'synthetic-1001.jpg',$filenameItem,'image/jpeg')]);
+multimediaFailure(fn()=>syntheticMapPlan($filenameFixture),'missing','a filename alone cannot identify a local map image');
+[$duplicateLocalFixture,,$duplicateLocalApi]=syntheticMapGallery(7,4);
+$duplicateItem=$duplicateLocalApi->items[5001];
+$duplicateItem->setMedia([
+    new MultimediaMedia(8001,'https://example.omeka.net/files/original/synthetic-1001.jpg',$duplicateItem,'image/jpeg'),
+    new MultimediaMedia(8999,'https://example.omeka.net/files/original/synthetic-1001.jpg',$duplicateItem,'image/jpeg'),
+]);
+multimediaFailure(fn()=>syntheticMapPlan($duplicateLocalFixture),'ambiguous','duplicate local map image sources are blocked');
+[$duplicateOriginalFixture]=syntheticMapGallery(7,4);
+$duplicateOriginal=$duplicateOriginalFixture->recordsByItem[1001][0];
+$duplicateOriginal['id']=9999;
+$duplicateOriginal['file_urls']['thumbnail']='https://example.omeka.net/files/square_thumbnails/other.jpg';
+$duplicateOriginalFixture->recordsByItem[1001][]=$duplicateOriginal;
+multimediaFailure(fn()=>syntheticMapPlan($duplicateOriginalFixture),'ambiguous','a local original URL shared by multiple Classic files is blocked');
+[$missingThumbnailFixture,,$missingThumbnailApi]=syntheticMapGallery(7,4);
+$missingThumbnailItem=$missingThumbnailApi->items[5001];
+$missingThumbnailItem->setMedia([new MissingThumbMedia(8001,'https://example.omeka.net/files/original/synthetic-1001.jpg',$missingThumbnailItem,'image/jpeg')]);
+multimediaFailure(fn()=>syntheticMapPlan($missingThumbnailFixture),'missing','map images without local thumbnails are blocked');
+[$wrongLocalOwnerFixture,,$wrongLocalOwnerApi]=syntheticMapGallery(7,4);
+$wrongLocalOwnerApi->items[5001]->setMedia([new MultimediaMedia(8001,'https://example.omeka.net/files/original/synthetic-1001.jpg',new MultimediaItem(9999),'image/jpeg')]);
+try { syntheticMapPlan($wrongLocalOwnerFixture); throw new RuntimeException('FAIL: wrong local map media owner was accepted'); }
+catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'ownership'),'map media must belong to its mapped local item'); }
+[$limitedMap]=syntheticMapGallery(7,4); $limitedMap->rateLimited=true;
+try { syntheticMapPlan($limitedMap); throw new RuntimeException('FAIL: map HTTP 429 was ignored'); }
+catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) { multimediaCheck(count($limitedMap->queries)===1,'map HTTP 429 stops further API requests'); }
+[$budgetMap]=syntheticMapGallery(7,4);
+(new ReflectionProperty(IndexController::class,'fileApiRequests'))->setValue($budgetMap,128);
+try { syntheticMapPlan($budgetMap); throw new RuntimeException('FAIL: map request budget was ignored'); }
+catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'request limit') && $budgetMap->queries===[],'map request exhaustion blocks before another source request'); }
+[$markerBudgetMap]=syntheticMapGallery(7,4);
+(new ReflectionProperty(IndexController::class,'mapMarkersProcessed'))->setValue($markerBudgetMap,99);
+try { syntheticMapPlan($markerBudgetMap); throw new RuntimeException('FAIL: map marker budget was ignored'); }
+catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'marker limit') && $markerBudgetMap->queries===[],'map marker exhaustion blocks before a file request'); }
+[$previewBudgetMap]=syntheticMapGallery(7,4);
+preg_match('~<div class="exhibit-block layout-geolocation-map">.*?</script>\s*<div class="geolocation-map"></div>\s*</div>~s',$previewBudgetMap->html,$mapFragment);
+multimediaCheck(isset($mapFragment[0]),'synthetic map block can be repeated for the preview budget');
+$previewBudgetMap->html=str_replace('<div class="exhibit-block layout-gallery">',str_repeat($mapFragment[0],14).'<div class="exhibit-block layout-gallery">',$previewBudgetMap->html);
+$budgetPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($previewBudgetMap,'example.omeka.net','/exhibits/show/synthetic/page','https://example.omeka.net');
+multimediaCheck(str_contains($budgetPreview['blocks'][14]['map_error'],'marker limit') && $previewBudgetMap->queries===[],'preview blocks more than 100 markers across map blocks before requesting files');
+[$deadlineMap]=syntheticMapGallery(7,4);
+(new ReflectionProperty(IndexController::class,'mapDeadline'))->setValue($deadlineMap,microtime(true)-1);
+try { syntheticMapPlan($deadlineMap); throw new RuntimeException('FAIL: map deadline was ignored'); }
+catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'time limit') && $deadlineMap->queries===[],'map deadline blocks before a file request'); }
+[$markupController,$markupLocations]=syntheticMapGallery(7,4);
+$parseMarker=new ReflectionMethod(IndexController::class,'parseMapMarkerHtml');
+foreach ([
+    str_replace('alt="Photo 1"','alt="Photo 1" onerror="evil()"',$markupLocations[0]['html']),
+    str_replace('<p>Marker caption 1</p>','<p><script>evil()</script></p>',$markupLocations[0]['html']),
+] as $unsafeMarker) {
+    try { $parseMarker->invoke($markupController,$unsafeMarker,'example.omeka.net'); throw new RuntimeException('FAIL: unsafe marker was accepted'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'unsupported'),'unsafe marker markup or attributes are blocked'); }
+}
 $badMapController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
 $badMapController->html=str_replace('"lat":41.2131788','"lat":91',$mapController->html);
 $badMapPreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($badMapController,'example.omeka.net','/exhibits/show/archivedevelopment/resources-for-research','https://example.omeka.net');

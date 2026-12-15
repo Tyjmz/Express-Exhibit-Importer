@@ -20,6 +20,7 @@ class MediaResolutionException extends \RuntimeException
 }
 
 class RemoteFileOwnershipException extends \RuntimeException {}
+class MapRequestLimitException extends \RuntimeException {}
 
 class SourceRateLimitException extends \RuntimeException
 {
@@ -36,15 +37,24 @@ class IndexController extends AbstractActionController
     private $db;
     private $api;
     private $mediaMetadataCache=[];
+    private $fileApiRequests=0;
+    private $mapRequestBudgetActive=false;
+    private $mapMarkersProcessed=0;
+    private $mapDeadline=null;
     private $documentCache=[];
     private static $lastSourceRequestAt=null;
     private $lastMediaResolutions=[];
     private $lastMapResolutions=[];
     private $purifier;
-    public function __construct($db, $api, $purifier=null) { $this->db = $db; $this->api = $api; $this->purifier = $purifier; }
+    private $moduleManager;
+    public function __construct($db, $api, $purifier=null, $moduleManager=null) { $this->db = $db; $this->api = $api; $this->purifier = $purifier; $this->moduleManager = $moduleManager; }
     public function indexAction()
     {
         $this->mediaMetadataCache=[];
+        $this->fileApiRequests=0;
+        $this->mapRequestBudgetActive=false;
+        $this->mapMarkersProcessed=0;
+        $this->mapDeadline=null;
         $this->documentCache=[];
         $source = trim((string)$this->params()->fromQuery('source', 'https://rnp.omeka.net'));
         $remote = (string)$this->params()->fromQuery('remote_id', '308');
@@ -92,7 +102,7 @@ class IndexController extends AbstractActionController
                     $batch=$this->batchPlan($host,$path,$source,$siteId);
                     if ($mode==='batch-create') {
                         self::assertBatchReady($batch,(string)$this->params()->fromPost('fingerprint',''));
-                        if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating pages.');
+                        if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and map or static map fallback before creating pages.');
                         if ($batch['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_pages')!=='yes') throw new \RuntimeException('Explicitly approve creation of title-only pages for structurally empty source containers.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
@@ -109,7 +119,7 @@ class IndexController extends AbstractActionController
                 $path = (string)$this->params()->fromQuery('page','');
                 $preview = $this->preview($host,$this->validPage($path),$source);
                 $plan = $this->plan($preview);
-                if ($plan['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and interactive map location-list fallback before creating the page.');
+                if ($plan['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and map or static map fallback before creating the page.');
                 if ($plan['requires_empty_page_review'] && $this->params()->fromPost('allow_empty_page')!=='yes') throw new \RuntimeException('Explicitly approve creation of a title-only page for the structurally empty source container.');
                 if (!hash_equals($plan['fingerprint'], (string)$this->params()->fromPost('fingerprint',''))) throw new \RuntimeException('Source or mapping changed. Preview again.');
                 $site = $this->api->read('sites',(int)$this->params()->fromPost('site_id'))->getContent();
@@ -460,6 +470,7 @@ class IndexController extends AbstractActionController
         $context=$this->textContext($root,$source.$resolvedPath);
         $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'empty_source'=>$emptySource,'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
+        $mapMarkersSeen=0;
         foreach (array_slice($nodes,0,50) as $blockIndex=>$node) {
             $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
             $b['block_number']=$blockIndex+1;
@@ -471,7 +482,11 @@ class IndexController extends AbstractActionController
             $isMapBlock=preg_match('~(?:^|\s)layout-geolocation-map(?:\s|$)~',$b['layout'])===1;
             if ($isMapBlock) {
                 try {
+                    if ($mapMarkersSeen>=100) throw new MapRequestLimitException('Map page marker limit exceeded.');
+                    $this->validateMapContainerStructure($node);
                     $b['map_locations']=$this->parseMapLocations($node,$host);
+                    $mapMarkersSeen+=count($b['map_locations']);
+                    if ($mapMarkersSeen>100) throw new MapRequestLimitException('Map page marker limit exceeded.');
                     foreach ($b['map_locations'] as $location) $b['items'][$location['item_id']]=[];
                 } catch (\Throwable $e) {
                     $b['map_locations']=[];
@@ -962,6 +977,11 @@ class IndexController extends AbstractActionController
         if ($preview['truncated'] || $preview['selector'] !== '//*[@id="exhibit-blocks"]' || !$preview['title']) throw new \RuntimeException('Unsupported or incomplete content container.');
         $grid = ['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
         $blocks=[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12)]; $warnings=[]; $mediaResolutions=[]; $mapResolutions=[]; $requiresMapReview=false; $substantiveContent=false;
+        $strictImages=(bool)array_filter($preview['blocks'],fn($block)=>preg_match('~(?:^|\s)layout-geolocation-map(?:\s|$)~',(string)$block['layout']));
+        if ($strictImages) {
+            $this->mapRequestBudgetActive=true;
+            if ($this->mapDeadline===null) $this->mapDeadline=microtime(true)+120;
+        }
         $context=$preview['text_context']??['ids'=>[],'base'=>$preview['resolved_url']];
         $slug='eei-'.strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',basename(rtrim($path,'/'))));
         $slug=substr($slug,0,100);
@@ -984,6 +1004,7 @@ class IndexController extends AbstractActionController
                 }
             }
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
+            if ($isMapLayout && ($b['attachments'] || !empty($b['embeds']))) throw new \RuntimeException('Attachments or embedded media outside map markers in a map block are unsupported.');
             foreach ($b['embeds']??[] as $embed) {
                 if (!empty($embed['pdf_candidate'])) {
                     throw new \RuntimeException('Direct PDF recognition failed at '.$embed['pdf_stage'].': '.$embed['reason']);
@@ -995,8 +1016,13 @@ class IndexController extends AbstractActionController
                 $warnings[]=$this->blockDiagnostic($blockIndex+1,$b,'Empty source block was omitted; no narrative or attachments were detected.');
                 continue;
             }
+            $mapBlock=null; $mapListBlock=null; $mapMediaBlock=null;
             if ($isMapLayout) {
+                $mapMarkers=[]; $mapAttachments=[];
+                $this->mapMarkersProcessed+=count($b['map_locations']);
+                if ($this->mapMarkersProcessed>100) throw new MapRequestLimitException('Map operation marker limit exceeded.');
                 foreach ($b['map_locations'] as $location) {
+                    $this->checkMapDeadline();
                     $matches=$b['items'][$location['item_id']]??[];
                     if ($matches===null) throw new \RuntimeException('Map marker original item '.$location['item_id'].' mapping lookup failed.');
                     if (count($matches)!==1) {
@@ -1007,11 +1033,28 @@ class IndexController extends AbstractActionController
                     if ((int)$item->id()!==(int)$matches[0]['item_id']) {
                         throw new \RuntimeException('Map marker original item '.$location['item_id'].' resolved to a different local item; mapping ownership could not be verified.');
                     }
-                    $mapResolutions[]=['remote_item_id'=>$location['item_id'],'local_item_id'=>(int)$item->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng']];
+                    $resolvedMedia=$this->resolveMapMedia($host,$location['item_id'],$location['src'],$item);
+                    $media=$resolvedMedia['media'];
+                    $caption=$this->validatedMapCaption($location['caption']);
+                    $mapMarkers[]=['title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng'],'caption'=>$caption];
+                    $number=count($mapMarkers);
+                    $attachmentCaption='<p>'.$number.'. '.htmlspecialchars($location['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    if ($location['alt']!=='') $attachmentCaption.='<p>Image description: '.htmlspecialchars($location['alt'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+                    $mapAttachments[]=['o:item'=>['o:id'=>(int)$item->id()],'o:media'=>['o:id'=>(int)$media->id()],'o:caption'=>$this->validatedMapCaption($attachmentCaption.$caption)];
+                    $mapResolutions[]=['remote_item_id'=>$location['item_id'],'remote_file_id'=>$resolvedMedia['remote_file_id'],'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'title'=>$location['title'],'latitude'=>$location['lat'],'longitude'=>$location['lng']];
                     $this->lastMapResolutions=$mapResolutions;
                 }
                 if (!empty($b['map_locations'])) {
-                    $warnings[]='Interactive map block '.($blockIndex+1).' is represented by a reviewed accessible location list; map tiles, marker icons, scripts, and thumbnail URLs are not imported.';
+                    $mappingAvailable=$this->mappingAvailable();
+                    if ($mappingAvailable) $mapBlock=$this->nativeMapBlock($mapMarkers);
+                    $mapListBlock=['o:layout'=>'html','o:data'=>['html'=>$this->mapLocationList($mapMarkers,$mappingAvailable)]];
+                    $mapMediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>'thumbnail','thumbnail_type'=>'square','show_title_option'=>'item_title'],'o:attachment'=>$mapAttachments];
+                    $warnings[]=$mappingAvailable
+                        ? 'Map block '.($blockIndex+1).' uses Mapping 2.4.1 and its configured basemap. Popups contain text only; photographs, links and captions are in the accompanying location list and media block.'
+                        : 'Mapping 2.4.1 is unavailable or unsupported. Map block '.($blockIndex+1).' will be imported as a static location list and photographs without interactivity.';
+                    $warnings[]='Map locations with the same coordinates may overlap. The ordered location list and photographs remain available if tiles or Mapping are unavailable.';
+                    if ($mappingAvailable) $warnings[]="Mapping's fit-all-features control does not include these overlay locations. The initial view is fitted to their bounds.";
+                    $warnings[]="If a selected local map photograph is later removed, Omeka may display its item's primary media instead; review attachments after media changes.";
                 }
             }
             $imageAttachments=array_filter($b['attachments'],fn($attachment)=>($attachment['type']??'image')==='image');
@@ -1038,11 +1081,12 @@ class IndexController extends AbstractActionController
                     $remoteItemId=(int)$a['id'];
                     $resolution=($a['type']??'image')==='pdf'
                         ? $this->resolvePdfMedia($host,$remoteItemId,$a['src']??'',$item)
-                        : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item);
+                        : ($strictImages ? $this->resolveMapMedia($host,$remoteItemId,$a['src']??'',$item) : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item));
                 }
                 $media=$resolution['media'];
                 $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>$a['caption']];
                 $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
+                if (isset($resolution['remote_file_id'])) $mediaResolutions[count($mediaResolutions)-1]['remote_file_id']=$resolution['remote_file_id'];
                 $this->lastMediaResolutions=$mediaResolutions;
                 if (($a['type']??'image')==='image' && !$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
             }
@@ -1050,12 +1094,6 @@ class IndexController extends AbstractActionController
             $doc=new \DOMDocument(); $doc->loadHTML('<?xml encoding="UTF-8">'.$b['html'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
             $xp=new \DOMXPath($doc);
             $body=$doc->getElementsByTagName('body')->item(0);
-            if ($isMapLayout && $b['map_locations']) {
-                $fallbackDoc=new \DOMDocument();
-                $fallbackDoc->loadHTML('<?xml encoding="UTF-8"><div>'.$this->mapLocationListHtml($b['map_locations']).'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
-                $fallbackRoot=$fallbackDoc->getElementsByTagName('body')->item(0);
-                foreach (iterator_to_array($fallbackRoot->childNodes) as $child) $body->appendChild($doc->importNode($child,true));
-            }
             $relocatedFallbacks=[]; $validEmbed=(bool)$supportedExternalMedia;
             $embedDetails=[];
             foreach ($b['embeds']??[] as $embed) $embedDetails[$embed['source_hash']]=$embed;
@@ -1104,10 +1142,15 @@ class IndexController extends AbstractActionController
             $warnings=array_merge($warnings,$b['format_warnings']??[]);
             foreach ($body->childNodes as $n) $html.=$this->safeText($n,$context,$warnings);
             $hasText=trim(strip_tags($html))!=='' || str_contains($html,' id="eei-');
-            $substantiveContent=$substantiveContent || $sourceHasText || (bool)$attachments || $validEmbed;
+            $substantiveContent=$substantiveContent || $sourceHasText || (bool)$attachments || $validEmbed || $mapListBlock!==null;
             $textBlock=['o:layout'=>'html','o:data'=>['html'=>$html]];
             $settings=implode(' ',$b['settings']);
-            if ($layout[1]==='layout-file-text' && $attachments && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
+            if ($isMapLayout && $mapListBlock!==null) {
+                if ($mapBlock!==null) $blocks[]=$this->gridBlock($mapBlock,12,'1');
+                $blocks[]=$this->gridBlock($mapListBlock,12,'1');
+                $blocks[]=$this->gridBlock($mapMediaBlock,12,'1');
+                if ($hasText) $blocks[]=$this->gridBlock($textBlock,12,'1');
+            } elseif ($layout[1]==='layout-file-text' && $attachments && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
                 $pair=$side[1]==='right' ? [$this->gridBlock($textBlock,7,'1'),$this->gridBlock($mediaBlock,5)] : [$this->gridBlock($mediaBlock,5,'1'),$this->gridBlock($textBlock,7)];
                 array_push($blocks,...$pair);
             } elseif ($layout[1]==='layout-gallery') {
@@ -1156,10 +1199,57 @@ class IndexController extends AbstractActionController
         }
         $requiresEmbedReview=!empty($preview['embeds']) || $requiresMapReview;
         if (!empty($preview['embeds'])) $warnings[]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
-        if ($requiresMapReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing an interactive map location-list fallback.';
+        if ($requiresMapReview) $warnings[]='Administrator review and explicit approval are required before creating a page containing a map or static map fallback.';
         $this->checkPreservedHtml($blocks,$warnings,$context);
         $warnings=array_values(array_unique($warnings));
         return ['blocks'=>$blocks,'layout_data'=>$grid,'slug'=>$slug,'warnings'=>$warnings,'media_resolutions'=>$mediaResolutions,'map_resolutions'=>$mapResolutions,'requires_embed_review'=>$requiresEmbedReview,'requires_empty_page_review'=>false,'fingerprint'=>hash('sha256',json_encode([$preview['url'],$preview['resolved_url'],$preview['title'],$grid,$blocks,$mediaResolutions,$mapResolutions,$warnings,$requiresEmbedReview],JSON_THROW_ON_ERROR))];
+    }
+    private function mappingAvailable(): bool
+    {
+        $module=$this->moduleManager ? $this->moduleManager->getModule('Mapping') : false;
+        return $module && $module->getState()===\Omeka\Module\Manager::STATE_ACTIVE
+            && $module->getDb('version')==='2.4.1' && $module->getIni('version')==='2.4.1';
+    }
+    private function nativeMapBlock(array $markers): array
+    {
+        $features=[]; $latitudes=[]; $longitudes=[];
+        foreach ($markers as $marker) {
+            $latitudes[]=$marker['latitude']; $longitudes[]=$marker['longitude'];
+            $plainCaption=html_entity_decode(strip_tags(preg_replace('~</p>~i',"\n",$marker['caption'])),ENT_QUOTES|ENT_HTML5,'UTF-8');
+            $features[]=['type'=>'Feature','geometry'=>['type'=>'Point','coordinates'=>[$marker['longitude'],$marker['latitude']]],'properties'=>['title'=>$marker['title'],'caption'=>trim($plainCaption)]];
+        }
+        $geojson=json_encode(['type'=>'FeatureCollection','features'=>$features],JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
+        $bounds=implode(',',[min($longitudes),min($latitudes),max($longitudes),max($latitudes)]);
+        return ['o:layout'=>'mappingMap','o:data'=>['bounds'=>$bounds,'max_zoom'=>14,'overlay_mode'=>'inclusive','overlays'=>[[
+            'type'=>'geojson','label'=>'Exhibition locations','geojson'=>$geojson,'open'=>true,'property_key_label'=>'title','property_key_comment'=>'caption','show_property_list'=>false,
+        ]]]];
+    }
+    private function mapLocationList(array $markers,bool $mappingAvailable): string
+    {
+        $notice=$mappingAvailable
+            ? 'The interactive map requires the Mapping module. If the map or its tiles are unavailable, use the locations and photographs below.'
+            : 'Interactive map unavailable during import: Mapping 2.4.1 was unavailable or unsupported. The locations and photographs are provided below as a static alternative.';
+        $html='<p>'.$notice.'</p><p>Locations in source order; photographs and local item links follow in the same order:</p><ol>';
+        foreach ($markers as $marker) {
+            $html.='<li>'.htmlspecialchars($marker['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').' (latitude '.$marker['latitude'].', longitude '.$marker['longitude'].')</li>';
+        }
+        $html.='</ol>';
+        if (!$this->purifier) return $html;
+        $purified=$this->purifier->purify($html);
+        $extract=function($value) {
+            $doc=new \DOMDocument();
+            $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$value.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $xp=new \DOMXPath($doc);
+            $lists=$xp->query('//ol');
+            if ($lists->length!==1) return null;
+            $items=$xp->query('./li',$lists->item(0));
+            $texts=[];
+            foreach ($items as $item) $texts[]=trim($item->textContent);
+            return [trim($doc->getElementsByTagName('div')->item(0)->textContent),$texts];
+        };
+        $before=$extract($html);
+        if ($before===null || $before!==$extract($purified)) throw new \RuntimeException('The configured HTML purifier cannot preserve the accessible map location list.');
+        return $purified;
     }
     private function resolveMedia($host,$remoteItemId,$imageUrl,$item)
     {
@@ -1175,7 +1265,7 @@ class IndexController extends AbstractActionController
         }
         try {
             $files=$this->remoteFiles($host,$remoteItemId);
-        } catch (SourceRateLimitException $e) { throw $e;
+        } catch (SourceRateLimitException|MapRequestLimitException $e) { throw $e;
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         } catch (\RuntimeException|\JsonException $e) {
@@ -1214,6 +1304,97 @@ class IndexController extends AbstractActionController
         $candidateIds=array_map(fn($m)=>(int)$m->id(),count($candidate)?$candidate:$media);
         if (count($candidate)>1) throw new MediaResolutionException('Ambiguous media: the Classic file source matches multiple local media files.','ambiguous',$localItemId,$candidateIds);
         throw new MediaResolutionException('Missing media: the matched Classic file has no source matching a local media file.','missing',$localItemId,$candidateIds);
+    }
+    private function validatedMapCaption(string $caption): string
+    {
+        if ($caption==='' || !$this->purifier) return $caption;
+        $purified=$this->purifier->purify($caption);
+        $paragraphTexts=function($html) {
+            $doc=new \DOMDocument();
+            $doc->loadHTML('<?xml encoding="UTF-8"><div>'.$html.'</div>',LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+            $root=$doc->getElementsByTagName('body')->item(0)->firstChild;
+            $texts=[];
+            foreach ($root->childNodes as $child) {
+                if ($child instanceof \DOMText && trim($child->nodeValue)==='') continue;
+                if (!$child instanceof \DOMElement || $child->tagName!=='p' || $child->getElementsByTagName('*')->length) return null;
+                $texts[]=$child->textContent;
+            }
+            return $texts;
+        };
+        if ($paragraphTexts($caption)!==$paragraphTexts($purified)) throw new \RuntimeException('The configured HTML purifier cannot preserve a map caption.');
+        return $purified;
+    }
+    private function resolveMapMedia($host,$remoteItemId,$imageUrl,$item)
+    {
+        $localItemId=(int)$item->id();
+        $media=$item->media();
+        if (!is_iterable($media)) throw new \RuntimeException('Local item media collection is unavailable.');
+        $media=array_values(is_array($media)?$media:iterator_to_array($media));
+        foreach ($media as $localMedia) {
+            $owner=$localMedia->item();
+            if (!$owner || (int)$owner->id()!==$localItemId) throw new \RuntimeException('Local media ownership does not match the mapped item.');
+        }
+        $this->mapRequestBudgetActive=true;
+        if ($this->mapDeadline===null) $this->mapDeadline=microtime(true)+120;
+        try {
+            $files=$this->remoteFiles($host,$remoteItemId);
+        } catch (SourceRateLimitException|MapRequestLimitException $e) { throw $e;
+        } catch (\RuntimeException|\JsonException $e) {
+            throw new MediaResolutionException('Missing map media: verified Classic file metadata is unavailable.','missing',$localItemId);
+        }
+        $identity=self::mediaUrlIdentity($imageUrl,$host);
+        $matches=[];
+        foreach ($files as $file) {
+            foreach (self::fileUrlValues($file['file_urls']??null) as $url) {
+                if ($identity!==null && self::mediaUrlIdentity($url,$host)===$identity) { $matches[]=$file; break; }
+            }
+        }
+        if (count($matches)!==1) {
+            $status=count($matches)>1?'ambiguous':'missing';
+            throw new MediaResolutionException(ucfirst($status).' map media: the thumbnail must match exactly one Classic file.',$status,$localItemId);
+        }
+        $file=$matches[0];
+        if (!isset($file['mime_type']) || !is_string($file['mime_type']) || !str_starts_with(strtolower($file['mime_type']),'image/')) {
+            throw new MediaResolutionException('Missing map media: the Classic file is not a verified image.','missing',$localItemId);
+        }
+        $urls=self::fileUrlValues($file['file_urls']['original']??null);
+        if (isset($file['original_filename']) && is_string($file['original_filename'])
+            && preg_match('~^(?:https?://|//|/)~i',$file['original_filename'])) $urls[]=$file['original_filename'];
+        $originals=[];
+        foreach ($urls as $url) {
+            $urlIdentity=self::mediaUrlIdentity($url,$host);
+            if ($urlIdentity!==null) $originals[$urlIdentity]=true;
+        }
+        $candidates=[]; $candidateSources=[];
+        foreach ($media as $localMedia) {
+            if (!method_exists($localMedia,'source') || !method_exists($localMedia,'mediaType')
+                || strtolower((string)$localMedia->mediaType())!==strtolower($file['mime_type'])) continue;
+            $source=(string)$localMedia->source();
+            if (!preg_match('~^(?:https?://|//|/)~i',$source)) continue;
+            $sourceIdentity=self::mediaUrlIdentity($source,$host);
+            if ($sourceIdentity!==null && isset($originals[$sourceIdentity])) {
+                $candidates[]=$localMedia;
+                $candidateSources[]=$sourceIdentity;
+            }
+        }
+        if (count($candidates)!==1) {
+            $status=count($candidates)>1?'ambiguous':'missing';
+            throw new MediaResolutionException(ucfirst($status).' map media: no unique local image has an exact verified Classic source URL.',$status,$localItemId,array_map(fn($m)=>(int)$m->id(),$candidates));
+        }
+        $matchingOriginals=0;
+        foreach ($files as $record) {
+            $recordUrls=self::fileUrlValues($record['file_urls']['original']??null);
+            if (isset($record['original_filename']) && is_string($record['original_filename'])
+                && preg_match('~^(?:https?://|//|/)~i',$record['original_filename'])) $recordUrls[]=$record['original_filename'];
+            foreach ($recordUrls as $url) {
+                if (self::mediaUrlIdentity($url,$host)===$candidateSources[0]) { ++$matchingOriginals; break; }
+            }
+        }
+        if ($matchingOriginals!==1) throw new MediaResolutionException('Ambiguous map media: the local source URL identifies multiple Classic files.','ambiguous',$localItemId,[(int)$candidates[0]->id()]);
+        if (!method_exists($candidates[0],'hasThumbnails') || !$candidates[0]->hasThumbnails()) {
+            throw new MediaResolutionException('Missing map media: the verified local image has no thumbnail.','missing',$localItemId,[(int)$candidates[0]->id()]);
+        }
+        return ['media'=>$candidates[0],'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic thumbnail and local original URL'];
     }
     private function resolvePdfMedia($host,$remoteItemId,$pdfUrl,$item)
     {
@@ -1384,10 +1565,14 @@ class IndexController extends AbstractActionController
     }
     private function remoteFiles($host,$remoteItemId)
     {
+        $this->checkMapDeadline();
         $cacheKey=$host.':'.$remoteItemId;
         if (array_key_exists($cacheKey,$this->mediaMetadataCache)) return $this->mediaMetadataCache[$cacheKey];
         $files=[]; $perPage=50; $maxPages=20;
         for ($page=1;$page<=$maxPages;++$page) {
+            if ($this->mapRequestBudgetActive && $this->fileApiRequests>=128) throw new MapRequestLimitException('Map operation Classic Files API request limit exceeded.');
+            $this->checkMapDeadline();
+            ++$this->fileApiRequests;
             $path='/api/files?item='.$remoteItemId.'&page='.$page.'&per_page='.$perPage;
             $records=$this->fileApiPage($host,$path);
             if (!is_array($records)) throw new \RuntimeException('Classic Files API returned an invalid response.');
@@ -1402,6 +1587,12 @@ class IndexController extends AbstractActionController
             if (count($records)<$perPage) { $this->mediaMetadataCache[$cacheKey]=$files; return $files; }
         }
         throw new \RuntimeException('Classic Files API pagination limit exceeded.');
+    }
+    private function checkMapDeadline(): void
+    {
+        if ($this->mapRequestBudgetActive && $this->mapDeadline!==null && microtime(true)>$this->mapDeadline) {
+            throw new MapRequestLimitException('Map operation time limit exceeded.');
+        }
     }
     protected function fileApiPage($host,$path)
     {
@@ -1558,6 +1749,24 @@ class IndexController extends AbstractActionController
         $layout=trim((string)($block['layout']??'')) ?: '(no layout class)';
         return 'Block '.$blockNumber.' (layout "'.$layout.'"; attachment types: '.($types?implode(', ',$types):'none detected').'): '.$reason;
     }
+    private function validateMapContainerStructure(\DOMNode $block): void
+    {
+        $xp=new \DOMXPath($block->ownerDocument);
+        $containers=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," geolocation-map ") or contains(concat(" ",normalize-space(@class)," ")," leaflet-container ")]',$block);
+        if ($containers->length!==1 || $containers->item(0)->parentNode!==$block || $block->getElementsByTagName('script')->length!==1) {
+            throw new \RuntimeException('Map block has an unsupported container or script structure.');
+        }
+        $container=$containers->item(0);
+        foreach ($container->childNodes as $child) {
+            if (!($child instanceof \DOMText) || trim($child->nodeValue)!=='') throw new \RuntimeException('Map container contains unsupported content.');
+        }
+        foreach ($block->childNodes as $child) {
+            if ($child===$container) break;
+            if ($child instanceof \DOMElement && strtolower($child->tagName)==='script') continue;
+            if ($child instanceof \DOMText && trim($child->nodeValue)==='') continue;
+            throw new \RuntimeException('Content preceding the map container cannot be reordered safely.');
+        }
+    }
     private function parseMapLocations(\DOMNode $block,string $host): array
     {
         $assignments=[];
@@ -1596,14 +1805,14 @@ class IndexController extends AbstractActionController
                 throw new \RuntimeException('Map marker '.($index+1).' has an unsupported structure.');
             }
             if ((!is_int($location['lat']) && !is_float($location['lat'])) || !is_finite((float)$location['lat'])
-                || (float)$location['lat'] < -90 || (float)$location['lat'] > 90
+                || (float)$location['lat'] < -85.05112878 || (float)$location['lat'] > 85.05112878
                 || (!is_int($location['lng']) && !is_float($location['lng'])) || !is_finite((float)$location['lng'])
                 || (float)$location['lng'] < -180 || (float)$location['lng'] > 180) {
                 throw new \RuntimeException('Map marker '.($index+1).' has invalid coordinates.');
             }
             if (!is_string($location['html'])) throw new \RuntimeException('Map marker '.($index+1).' has invalid HTML data.');
             $marker=$this->parseMapMarkerHtml($location['html'],$host);
-            $validated[]=['lat'=>(float)$location['lat'],'lng'=>(float)$location['lng'],'item_id'=>$marker['item_id'],'title'=>$marker['title']];
+            $validated[]=['lat'=>(float)$location['lat'],'lng'=>(float)$location['lng']]+$marker;
         }
         return $validated;
     }
@@ -1675,9 +1884,16 @@ class IndexController extends AbstractActionController
                 throw new \RuntimeException('Map marker HTML contains text outside its geolocation balloon.');
             }
         }
-        foreach ($xp->query('.//*',$balloon) as $element) {
-            if (!in_array(strtolower($element->tagName),['div','a','img'],true)) {
+        foreach (array_merge([$balloon],iterator_to_array($xp->query('.//*',$balloon))) as $element) {
+            $tag=strtolower($element->tagName);
+            $allowed=['div'=>['class'],'a'=>['class','href'],'img'=>['src','alt'],'p'=>[]];
+            if (!isset($allowed[$tag])) {
                 throw new \RuntimeException('Map marker HTML contains unsupported markup.');
+            }
+            foreach ($element->attributes as $attribute) {
+                if (!in_array(strtolower($attribute->name),$allowed[$tag],true)) {
+                    throw new \RuntimeException('Map marker HTML contains an unsupported attribute.');
+                }
             }
         }
         $titleContainers=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," geolocation_balloon_title ")]',$balloon);
@@ -1695,6 +1911,10 @@ class IndexController extends AbstractActionController
         if (!$imageAnchor || $imageAnchor->getNodePath()===$titleAnchor->getNodePath()) {
             throw new \RuntimeException('Map marker thumbnail association is ambiguous.');
         }
+        if ($titleContainers->item(0)->parentNode!==$balloon || $titleAnchor->parentNode!==$titleContainers->item(0)
+            || $imageAnchor->parentNode!==$balloon || $images->item(0)->parentNode!==$imageAnchor) {
+            throw new \RuntimeException('Map marker contains an unsupported structure.');
+        }
         $ids=[];
         foreach ([$titleAnchor,$imageAnchor] as $anchor) {
             $href=$anchor->getAttribute('href');
@@ -1708,21 +1928,39 @@ class IndexController extends AbstractActionController
         $title=trim(preg_replace('/\s+/u',' ',(string)$titleAnchor->textContent));
         if ($title==='' || strlen($title)>500) throw new \RuntimeException('Map marker title is empty or exceeds the supported size limit.');
         $src=$images->item(0)->getAttribute('src');
-        if ($src==='' || preg_match('~[\x00-\x20\x7f]~',$src)) throw new \RuntimeException('Map marker thumbnail reference is malformed.');
-        return ['item_id'=>(int)array_key_first($ids),'title'=>$title];
-    }
-    private function mapLocationListHtml(array $locations): string
-    {
-        $html='<div><p>Interactive map not reproduced. Center, zoom, basemap, tiles, and marker imagery are omitted. Reviewed accessible location list:</p><ul>';
-        foreach ($locations as $location) {
-            $lat=rtrim(rtrim(sprintf('%.10F',$location['lat']),'0'),'.');
-            $lng=rtrim(rtrim(sprintf('%.10F',$location['lng']),'0'),'.');
-            if ($lat==='-0') $lat='0';
-            if ($lng==='-0') $lng='0';
-            $title=htmlspecialchars($location['title'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
-            $html.='<li>'.$title.' — latitude '.$lat.', longitude '.$lng.' (original item '.$location['item_id'].')</li>';
+        if ($src==='' || preg_match('~[\x00-\x20\x7f]~',$src) || self::mediaUrlIdentity($src,$host)===null) throw new \RuntimeException('Map marker thumbnail reference is malformed.');
+        $captionContainers=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$balloon);
+        $metadataContainers=$xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," slide-meta ")]',$balloon);
+        if ($captionContainers->length!==$metadataContainers->length || $captionContainers->length>1) {
+            throw new \RuntimeException('Map marker caption association is ambiguous.');
         }
-        return $html.'</ul></div>';
+        $caption='';
+        if ($captionContainers->length) {
+            $captionNode=$captionContainers->item(0);
+            if ($captionNode->parentNode!==$metadataContainers->item(0) || $metadataContainers->item(0)->parentNode!==$balloon) throw new \RuntimeException('Map marker caption association is ambiguous.');
+            foreach ($captionNode->childNodes as $child) {
+                if ($child instanceof \DOMText && trim($child->nodeValue)==='') continue;
+                if (!$child instanceof \DOMElement || strtolower($child->tagName)!=='p' || $child->getElementsByTagName('*')->length) {
+                    throw new \RuntimeException('Map marker caption contains unsupported markup.');
+                }
+                $caption.='<p>'.htmlspecialchars($child->textContent,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</p>';
+            }
+        }
+        $paragraphs=$captionContainers->length?$xp->query('./p',$captionContainers->item(0))->length:0;
+        if ($xp->query('.//*',$balloon)->length!==4+($captionContainers->length?2+$paragraphs:0)
+            || $xp->query('.//comment() | .//processing-instruction()',$balloon)->length) {
+            throw new \RuntimeException('Map marker HTML contains unsupported markup.');
+        }
+        foreach ($xp->query('.//text()',$balloon) as $text) {
+            if (trim($text->nodeValue)==='') continue;
+            $insideTitle=false; $insideCaption=false;
+            for ($parent=$text->parentNode;$parent && $parent!==$balloon;$parent=$parent->parentNode) {
+                if ($parent===$titleAnchor) $insideTitle=true;
+                if ($captionContainers->length && $parent===$captionContainers->item(0)) $insideCaption=true;
+            }
+            if (!$insideTitle && !$insideCaption) throw new \RuntimeException('Map marker contains unsupported text.');
+        }
+        return ['item_id'=>(int)array_key_first($ids),'title'=>$title,'src'=>self::urlWithoutSignedQuery($src),'alt'=>$images->item(0)->getAttribute('alt'),'caption'=>$caption];
     }
     private function attachmentCaptions(\DOMXPath $xp,\DOMNode $block,array $anchors): array
     {
