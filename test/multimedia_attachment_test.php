@@ -1506,9 +1506,107 @@ foreach (["LF"=>"\n","CRLF"=>"\r\n"] as $lineEndingName=>$lineEnding) {
     multimediaCheck($failure!==null && str_contains($failure->getMessage(),'outside a recognized content block'),$lineEndingName.' standalone objects cannot be silently discarded');
 }
 [$landingObject]=objectFixtureController();
-$landingObject->pages=['/exhibits/show/synthetic'=>$landingObject->html.'<a href="/exhibits/show/synthetic/album">Album</a>', '/exhibits/show/synthetic/album'=>'<h1>Album</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Text.</p></div></div>'];
+$landingHtml=str_replace('id="exhibit-blocks"','id="content"',$landingObject->html);
+$landingObject->pages=['/exhibits/show/synthetic'=>$landingHtml.'<a href="/exhibits/show/synthetic/album">Album</a>', '/exhibits/show/synthetic/album'=>'<h1>Album</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Text.</p></div></div>'];
 $landingBatch=$batchMethod->invoke($landingObject,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
 multimediaCheck($landingBatch['blocked'] && str_contains($landingBatch['rows'][0]['error'],'cannot preserve PDF object attachments'),'landing-page paragraph extraction cannot silently discard PDF objects');
+$mixedItem=new MultimediaItem(700);
+$mixedItem->setMedia([
+    new MultimediaMedia(1902,'https://example.omeka.net/files/original/synthetic-manual.pdf',$mixedItem,'application/pdf'),
+    new MultimediaMedia(1901,'https://example.omeka.net/files/original/synthetic-image.jpg',$mixedItem,'image/jpeg'),
+]);
+$mixedController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($mixedItem));
+$mixedController->records=[
+    ['id'=>9201,'item'=>['id'=>42],'mime_type'=>'application/pdf','original_filename'=>'synthetic-manual.pdf','file_urls'=>['original'=>'https://example.omeka.net/files/original/synthetic-manual.pdf']],
+    ['id'=>9202,'item'=>['id'=>42],'mime_type'=>'image/jpeg','original_filename'=>'synthetic-image.jpg','file_urls'=>['original'=>'https://example.omeka.net/files/original/synthetic-image.jpg','thumbnail'=>'https://example.omeka.net/files/thumbnails/synthetic-image.jpg']],
+];
+$mixedController->html='<h1>Mixed standard file layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file"><div class="exhibit-items left"><div class="exhibit-item"><a href="/items/show/42">Associated document</a><iframe title="Synthetic PDF" src="https://example.omeka.net/files/original/synthetic-manual.pdf"></iframe><div class="exhibit-item-caption"><p>Document caption.</p></div></div><div class="exhibit-item"><a href="/items/show/42"><img src="https://example.omeka.net/files/thumbnails/synthetic-image.jpg" alt="Synthetic photograph"></a><div class="exhibit-item-caption"><p>Image caption.</p></div></div></div><p>Mixed narrative is preserved.</p></div></div>';
+[$mixedPreview,$mixedPlan]=multimediaPlan($mixedController);
+$mixedAttachments=$mixedPreview['blocks'][0]['attachments'];
+multimediaCheck(array_column($mixedAttachments,'type')===['pdf','image'],'standard layout-file supports mixed PDF and image attachments in source order');
+multimediaCheck(array_column($mixedAttachments,'caption')===['<p>Document caption.</p>','<p>Image caption.</p>'],'mixed standard attachments retain their associated captions');
+multimediaCheck(array_column($mixedPlan['media_resolutions'],'media_id')===[1902,1901] && array_column($mixedPlan['media_resolutions'],'type')===['pdf','image'],'mixed native media attachments preserve verified source order and type');
+multimediaCheck(str_contains(implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$mixedPlan['blocks'])),'Mixed narrative is preserved.'),'mixed native media blocks preserve surrounding narrative');
 
+$pdfOnlyItem=new MultimediaItem(700);
+$pdfOnlyItem->setMedia([new MultimediaMedia(1903,'https://example.omeka.net/files/original/pdf-only.pdf',$pdfOnlyItem,'application/pdf')]);
+$pdfOnlyController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($pdfOnlyItem));
+$pdfOnlyController->records=[pdfRecord('application/pdf','pdf-only.pdf','https://example.omeka.net/files/original/pdf-only.pdf',42,9203)];
+$pdfOnlyController->html='<h1>PDF-only standard file layout</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file"><div class="exhibit-items"><div class="exhibit-item"><a href="/items/show/42">Associated PDF</a><iframe title="PDF-only document" src="https://example.omeka.net/files/original/pdf-only.pdf"></iframe><div class="exhibit-item-caption"><p>PDF-only caption.</p></div></div></div><p>PDF-only narrative.</p></div></div>';
+[$pdfOnlyPreview,$pdfOnlyPlan]=multimediaPlan($pdfOnlyController);
+multimediaCheck(count($pdfOnlyPreview['blocks'][0]['attachments'])===1 && $pdfOnlyPlan['media_resolutions'][0]['type']==='pdf','standard layout-file supports PDF-only content with a native verified PDF media attachment');
+
+$derivativeItem=new MultimediaItem(700);
+$derivativeItem->setMedia([new MultimediaMedia(1950,'https://example.omeka.net/files/original/AllGenderBathrooms.pdf',$derivativeItem,'application/pdf')]);
+$derivativeController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($derivativeItem));
+$derivativeController->records=[['id'=>122,'item'=>['id'=>100],'mime_type'=>'application/pdf','original_filename'=>'AllGenderBathrooms.pdf','file_urls'=>['original'=>'https://example.omeka.net/files/original/AllGenderBathrooms.pdf','thumbnail'=>'https://example.omeka.net/files/thumbnails/AllGenderBathrooms.jpg']]];
+$derivativeController->html='<h1>JPEG derivative of PDF original</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file"><div class="exhibit-items"><div class="exhibit-item"><a href="/items/show/100"><img src="https://example.omeka.net/files/thumbnails/AllGenderBathrooms.jpg" alt="All-gender bathrooms document"></a><div class="exhibit-item-caption"><p>Document caption.</p></div></div></div><p>Document narrative.</p></div></div>';
+[,$derivativePlan]=multimediaPlan($derivativeController);
+multimediaCheck($derivativePlan['media_resolutions'][0]['media_id']===1950 && $derivativePlan['media_resolutions'][0]['type']==='pdf','Classic PDF MIME and original-file metadata identify a PDF attachment whose HTML derivative is JPEG');
+$missingDerivativeController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$missingDerivativeController->records=$derivativeController->records;
+$missingDerivativeController->html=$derivativeController->html;
+multimediaFailure(fn()=>multimediaPlan($missingDerivativeController),'missing','a JPEG derivative cannot bypass missing local PDF media safeguards');
+$unverifiedDerivativeItem=new MultimediaItem(700);
+$unverifiedDerivativeItem->setMedia([new MultimediaMedia(1951,'https://example.omeka.net/files/original/AllGenderBathrooms.pdf',$unverifiedDerivativeItem,'application/pdf')]);
+$unverifiedDerivativeController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($unverifiedDerivativeItem));
+$unverifiedDerivativeController->records=[];
+$unverifiedDerivativeController->html=$derivativeController->html;
+try {
+    multimediaPlan($unverifiedDerivativeController);
+    throw new RuntimeException('FAIL: local PDF was accepted without matching Classic original metadata');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->mediaType==='pdf' && $e->status==='missing','an image thumbnail cannot resolve local PDF media without verified Classic metadata');
+}
+
+$externalMarkup='<h1>External narrative images</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><p>Before images.</p>';
+for ($i=1;$i<=10;$i++) $externalMarkup.='<a href="https://photos.example.invalid/image-'.$i.'.jpg"><img src="https://photos.example.invalid/thumb-'.$i.'.jpg" alt="Contributor '.$i.'"></a>';
+$externalMarkup.='<figure><img src="https://photos.example.invalid/unlinked.jpg" alt="Contributor without link"><figcaption>External figure caption remains.</figcaption></figure><p>After images.</p></div></div>';
+$externalController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$externalController->html=$externalMarkup;
+[$externalPreview,$externalPlan]=multimediaPlan($externalController);
+$externalBlock=$externalPreview['blocks'][0];
+$externalHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$externalPlan['blocks']));
+multimediaCheck(count($externalBlock['external_images'])===11 && count($externalBlock['images'])===0 && count($externalBlock['attachments'])===0,'all eleven external narrative images, including an unlinked image, are distinguished from archival attachments');
+multimediaCheck(substr_count($externalHtml,'External image not imported:')===11 && strpos($externalHtml,'Before images.')<strpos($externalHtml,'Contributor 1') && strpos($externalHtml,'Contributor 10')<strpos($externalHtml,'Contributor without link') && strpos($externalHtml,'Contributor without link')<strpos($externalHtml,'After images.'),'external images receive disclosed accessible fallbacks in original content order');
+multimediaCheck(str_contains($externalHtml,'External figure caption remains.'),'external image fallback preserves its surrounding narrative caption');
+multimediaCheck(substr_count($externalHtml,'<a href=')===10 && !preg_match('~<a href="[^"]*">\s*</a>~',$externalHtml) && $externalController->queries===[],'external image links remain nonempty and no external image is fetched');
+$ambiguousImageController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$ambiguousImageController->html='<h1>Ambiguous archival image</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file"><div class="exhibit-item"><img src="https://example.omeka.net/files/thumbnails/unlinked.jpg" alt="Unlinked archival image"></div><p>Narrative.</p></div></div>';
+$ambiguousImagePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($ambiguousImageController,'example.omeka.net','/exhibits/show/synthetic/ambiguous-image','https://example.omeka.net');
+multimediaCheck(count($ambiguousImagePreview['blocks'][0]['ambiguous_images'])===1,'images in archival item containers without verified item associations are not downgraded to narrative images');
+try {
+    (new ReflectionMethod(IndexController::class,'plan'))->invoke($ambiguousImageController,$ambiguousImagePreview);
+    throw new RuntimeException('FAIL: ambiguous archival image was accepted as an external narrative image');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'no verified item association'),'unresolved archival image attachment blocks creation');
+}
+
+$archivalAndExternalItem=new MultimediaItem(700);
+$archivalAndExternalItem->setMedia([new MultimediaMedia(1960,'https://example.omeka.net/files/original/archival-photo.jpg',$archivalAndExternalItem,'image/jpeg')]);
+$archivalAndExternal=new MultimediaController(new MultimediaDatabase(),new MultimediaApi($archivalAndExternalItem));
+$archivalAndExternal->records=[['id'=>9301,'item'=>['id'=>42],'mime_type'=>'image/jpeg','original_filename'=>'archival-photo.jpg','file_urls'=>['original'=>'https://example.omeka.net/files/original/archival-photo.jpg','thumbnail'=>'https://example.omeka.net/files/thumbnails/archival-photo.jpg']]];
+$archivalAndExternal->html='<h1>Archival and narrative imagery</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file"><p>Introduction.</p><a href="/items/show/42"><img src="https://example.omeka.net/files/thumbnails/archival-photo.jpg" alt="Archival photograph"></a><p><a href="https://photos.example.invalid/external.jpg"><img src="https://photos.example.invalid/external-thumb.jpg" alt="External narrative photograph"></a></p><p>Closing narrative.</p></div></div>';
+[$archivalPreview,$archivalPlan]=multimediaPlan($archivalAndExternal);
+$archivalHtml=implode("\n",array_map(fn($block)=>$block['o:layout']==='html'?$block['o:data']['html']:'',$archivalPlan['blocks']));
+multimediaCheck(count($archivalPreview['blocks'][0]['attachments'])===1 && count($archivalPreview['blocks'][0]['external_images'])===1 && $archivalPlan['media_resolutions'][0]['media_id']===1960,'a verified archival attachment is resolved alongside a separately disclosed external narrative image');
+multimediaCheck(str_contains($archivalHtml,'External image not imported: External narrative photograph.') && str_contains($archivalHtml,'Closing narrative.'),'external image fallback does not discard adjacent narrative or the archival attachment');
+
+$landingController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$landingController->pages['/exhibits/show/synthetic']='<h1>Synthetic history</h1><div id="content"><nav><a href="/exhibits/show/synthetic/child">Child page navigation</a></nav><p>Introductory <strong>formatted</strong> narrative.</p><h2>Credits</h2><p>Curatorial credit and attribution.</p><p><img src="https://photos.example.invalid/landing.jpg" alt="External landing illustration"></p><footer>Theme footer.</footer></div>';
+$landingController->pages['/exhibits/show/synthetic/child']='<h1>Child page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Child narrative.</p></div></div>';
+$landingBatch=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($landingController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+$landingHtml=$landingBatch['rows'][0]['plan']['blocks'][1]['o:data']['html'];
+multimediaCheck(!$landingBatch['blocked'] && str_contains($landingHtml,'<strong>formatted</strong>') && str_contains($landingHtml,'Curatorial credit and attribution.'),'landing extraction preserves formatted narrative and credits');
+multimediaCheck(!str_contains($landingHtml,'Child page navigation') && !str_contains($landingHtml,'Theme footer') && str_contains($landingHtml,'External image not imported: External landing illustration.'),'landing extraction excludes theme navigation and footer while disclosing external images');
+
+$emptyExhibitionController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
+$emptyExhibitionController->pages['/exhibits/show/empty']=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks.html');
+try {
+    (new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($emptyExhibitionController,'example.omeka.net','/exhibits/show/empty','https://example.omeka.net',1);
+    throw new RuntimeException('FAIL: structurally empty exhibition passed batch preflight');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'structurally empty') && str_contains($e->getMessage(),'Verify the source manually'),'empty exhibition diagnostic distinguishes an apparently empty exhibition from discovery uncertainty');
+}
 echo "Multimedia attachment tests passed\n";
 }

@@ -118,6 +118,15 @@ captionFailure(fn()=>captionPlan($controller,$preview),'Ambiguous caption');
 $orphan=captionPage(imageAnchor().imageAnchor().'<p>Intervening text</p><div class="exhibit-item-caption">Unassigned</div>');
 [$controller,$preview]=captionPreview($orphan);
 captionFailure(fn()=>captionPlan($controller,$preview),'Ambiguous caption');
+foreach (['<p></p>','<p>   </p>','<p>&nbsp;</p>','<p>&#160;</p>'] as $emptyCaption) {
+    [$controller,$preview]=captionPreview(captionPage(imageAnchor().'<div class="slide-meta"><div class="exhibit-item-caption"><p>Verified caption</p></div></div><div class="exhibit-item-caption">'.$emptyCaption.'</div>'));
+    $emptyCaptionPlan=captionPlan($controller,$preview);
+    $emptyCaptionMedia=array_values(array_filter($emptyCaptionPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+    captionCheck($emptyCaptionMedia[0]['o:attachment'][0]['o:caption']==='<p>Verified caption</p>','semantically empty caption containers do not make a substantive caption ambiguous');
+}
+$multipleCaptions=captionPage(imageAnchor().'<div class="slide-meta"><div class="exhibit-item-caption"><p>First substantive caption</p></div><div class="exhibit-item-caption"><p>Second substantive caption</p></div></div>');
+[$controller,$preview]=captionPreview($multipleCaptions);
+captionFailure(fn()=>captionPlan($controller,$preview),'Ambiguous caption');
 
 $single=captionPage('<figure>'.imageAnchor().'<figcaption class="exhibit-item-caption">Single caption</figcaption></figure>');
 [$controller,$preview]=captionPreview($single);

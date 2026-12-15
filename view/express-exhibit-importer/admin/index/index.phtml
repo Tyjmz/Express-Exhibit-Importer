@@ -44,6 +44,7 @@
 <h4>Text preview</h4><p style="white-space:pre-wrap"><?= $e($b['text']) ?></p>
 <h4>Images (<?= count($b['images']) ?>)</h4>
 <ul><?php foreach ($b['images'] as $img): ?><li><?= $e($img['src']) ?> — Alt: <?= $e($img['hasAlt'] ? ($img['alt'] ?: '(empty)') : '(missing)') ?></li><?php endforeach; ?></ul>
+<?php if (!empty($b['external_images'])): ?><h4>External narrative images (not downloaded)</h4><ul><?php foreach ($b['external_images'] as $image): ?><li>Not imported; accessible text fallback: <?= $e($image['description']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 <h4>Item link matches</h4>
 <?php if (!$b['items']): ?><p>No explicit item links detected.</p><?php endif; ?>
 <ul><?php foreach ($b['items'] as $id=>$matches): ?><li>Original <?= $e($id) ?> — <?= $matches===null?'Lookup unavailable':(count($matches)===1?'Matched':(count($matches)>1?'Ambiguous':'Missing')) ?><?php foreach ($matches ?? [] as $match): ?> — <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$match['item_id'],'action'=>'show'])) ?>">Local item <?= $e($match['item_id']) ?></a><?php endforeach; ?></li><?php endforeach; ?></ul>
@@ -79,6 +80,7 @@
 <?php foreach ($batch['rows'] as $row): ?>
 <section>
 <h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a>
+<?php foreach ($row['external_images']??[] as $image): ?><p>External narrative image not downloaded; accessible text fallback: <?= $e($image['description']) ?></p><?php endforeach; ?>
 <?php foreach ($row['embeds']??[] as $embed): ?><p>External embed: <?= $e($embed['provider']) ?> — <?= $embed['valid']?'validated link fallback':'unsupported; content not imported' ?> — <?= $e($embed['title']) ?><?php if (!$embed['valid']): ?> — <?= $e($embed['reason']) ?><?php endif; ?></p><?php endforeach; ?>
 <?php foreach ($row['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
 <?php foreach ($row['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>

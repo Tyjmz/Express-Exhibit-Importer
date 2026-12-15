@@ -103,7 +103,7 @@ check(count($nav['rows'])===2 && count($nav['navigation'][0]['links'])===1,'navi
 $controller->responses[$root]=ok($landing);
 $batch=invokePrivate($controller,'batchPlan','example.omeka.net',$root,'https://example.omeka.net',1);
 check(!$batch['blocked'] && count($batch['rows'])===3 && $batch['rows'][0]['url']==='https://example.omeka.net'.$root,'existing landing page remains distinct');
-check(count($batch['rows'][0]['plan']['warnings'])===1,'existing landing retains paragraph-only planner');
+check(!in_array('Landing preview extracts paragraphs only; check credits and other content.',$batch['rows'][0]['plan']['warnings'],true),'existing landing uses the supported narrative extractor without a paragraph-only limitation');
 $controller->responses[$second]=redirect($first);
 $batch=invokePrivate($controller,'batchPlan','example.omeka.net',$root,'https://example.omeka.net',1);
 check($batch['blocked'] && str_contains($batch['rows'][2]['error'],'redirects to another candidate'),'other aliases block duplicate import');
