@@ -323,37 +323,54 @@ class IndexController extends AbstractActionController
     {
         $doc=$this->document($host,$path,$resolvedPath); $first=rtrim($resolvedPath,'/');
         $paths=$this->exhibitionPages($doc,$host,$path,$resolvedPath,true);
-        if (count($paths)<($first===$path?2:1) || count($paths)>12) throw new \RuntimeException('Batch requires up to 12 discovered pages, including at least one content page.');
+        if (count($paths)>12) throw new \RuntimeException('Batch is limited to 12 discovered pages.');
+        if (count($paths)<($first===$path?2:1)) {
+            if ($first===$path) {
+                $rootPreview=$this->preview($host,$this->validExhibit($path),$source);
+                if (!empty($rootPreview['empty_source']) && empty($rootPreview['embeds'])) {
+                    throw new \RuntimeException('This exhibition appears structurally empty: no substantive narrative or child-page navigation was discovered. Verify the source manually; an undiscovered page structure is still possible.');
+                }
+            }
+            throw new \RuntimeException('No content pages were discovered. Page discovery may have missed child-page navigation; verify the source exhibition before importing.');
+        }
         $rows=[]; $blocked=false; $slugs=[]; $requiresEmbedReview=false; $requiresEmptyPageReview=false;
         foreach (array_keys($paths) as $p) {
-            $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'media_type'=>null,'local_item_id'=>null,'media_resolutions'=>[],'map_resolutions'=>[],'embeds'=>[],'standalone_attachments'=>[],'unsupported_media'=>[]];
+            $row=['title'=>$p,'url'=>$source.$p,'plan'=>null,'error'=>null,'media_candidates'=>[],'media_resolution_status'=>null,'media_type'=>null,'local_item_id'=>null,'media_resolutions'=>[],'map_resolutions'=>[],'embeds'=>[],'standalone_attachments'=>[],'unsupported_media'=>[],'external_images'=>[]];
             $this->lastMediaResolutions=[];
             $this->lastMapResolutions=[];
             try {
                 $preview=$this->preview($host,$p===$path?$this->validExhibit($p):$this->validPage($p),$source); $row['title']=$preview['title'];
                 $row['embeds']=$preview['embeds'];
+                foreach ($preview['blocks'] as $sourceBlock) array_push($row['external_images'],...($sourceBlock['external_images']??[]));
                 $row['standalone_attachments']=$preview['standalone_attachments']??[];
                 foreach ($preview['blocks'] as $sourceBlock) array_push($row['unsupported_media'],...($sourceBlock['unsupported_media']??[]));
                 if (rtrim(parse_url($preview['resolved_url'],PHP_URL_PATH),'/')!==$p) throw new \RuntimeException('Page redirects to another candidate path; review the source before importing.');
-                if ($p===$path) {
+                if ($p===$path && $preview['selector']!=='//*[@id="exhibit-blocks"]') {
                     foreach ($preview['blocks'] as $blockIndex=>$sourceBlock) {
                         if (preg_match('~(?:^|\s)layout-geolocation-map(?:\s|$)~',$sourceBlock['layout'])) {
                             throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$sourceBlock,'Landing-page paragraph extraction cannot preserve interactive map content; import and review this map as a content page.'));
                         }
+                        if (!empty($sourceBlock['attachments']) || !empty($sourceBlock['unsupported_media'])) {
+                            throw new \RuntimeException($this->blockDiagnostic($blockIndex+1,$sourceBlock,'Landing narrative contains archival or unsupported media outside a supported content layout; review it as a content page.'));
+                        }
                     }
-                    $xp=new \DOMXPath($doc); $root=$xp->query('//*[@id="content"]')->item(0);
+                    $xp=new \DOMXPath($doc); $root=null;
+                    foreach (['//*[@id="content"]','//main','//*[@id="exhibit"]'] as $query) {
+                        $root=$xp->query($query)->item(0);
+                        if ($root) break;
+                    }
                     if (!$root || !$preview['title']) throw new \RuntimeException('Landing content not found.');
-                    $html='';
-                    foreach ($xp->query('.//p',$root) as $n) {
-                        if ($xp->query('ancestor::nav',$n)->length) continue;
-                        $html.=$this->safeText($n);
-                    }
+                    $landingWarnings=[];
+                    $externalImages=[];
+                    $html=$this->landingNarrativeHtml($root,$preview['title'],$host,$preview['text_context'],$landingWarnings,$externalImages);
+                    $row['external_images']=$externalImages;
                     $landingHasText=trim(strip_tags($html))!=='';
                     $landingEmbeds=$preview['embeds'];
                     foreach ($landingEmbeds as $embed) $html.=$this->embedFallbackHtml($embed);
                     if (!trim(strip_tags($html))) throw new \RuntimeException('Landing narrative not found.');
                     $grid=['grid_columns'=>'12','template_name'=>'','grid_column_gap'=>'10','grid_row_gap'=>'10'];
-                    $plan=['layout_data'=>$grid,'blocks'=>[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12),$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$html]],12)],'warnings'=>['Landing preview extracts paragraphs only; check credits and other content.']];
+                    $plan=['layout_data'=>$grid,'blocks'=>[$this->gridBlock(['o:layout'=>'pageTitle','o:data'=>[]],12),$this->gridBlock(['o:layout'=>'html','o:data'=>['html'=>$html]],12)],'warnings'=>$landingWarnings];
+                    if ($externalImages) $plan['warnings'][]='External landing-page images were not downloaded and are represented by accessible disclosures; review the original page.';
                     $plan['requires_embed_review']=(bool)$landingEmbeds;
                     foreach ($landingEmbeds as $embed) $plan['warnings'][]=$embed['valid']?$embed['provider'].' content is represented by a reviewed, accessible link; native iframe rendering is not supported by this importer.':'Unsupported external embed detected; its interactive content was not imported.';
                     if ($landingEmbeds) $plan['warnings'][]='Administrator review and explicit approval are required before creating a page containing external embed fallbacks.';
@@ -461,7 +478,7 @@ class IndexController extends AbstractActionController
         $result = ['title'=>$title,'url'=>$source.$path,'resolved_url'=>$source.$resolvedPath,'selector'=>$selector,'blocks'=>[],'embeds'=>[],'standalone_embeds'=>[],'standalone_attachments'=>[],'empty_source'=>$emptySource,'truncated'=>count($blocks)>50,'text_context'=>$context];
         $nodes = $blocks->length ? iterator_to_array($blocks) : [$root];
         foreach (array_slice($nodes,0,50) as $blockIndex=>$node) {
-            $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
+            $b=['layout'=>$node->getAttribute('class'),'html'=>'','text'=>'','images'=>[],'external_images'=>[],'ambiguous_images'=>[],'links'=>[],'items'=>[],'attachments'=>[],'settings'=>[],'embeds'=>[],'unsupported_media'=>[]];
             $b['block_number']=$blockIndex+1;
             $b['truncated']=strlen($doc->saveHTML($node))>100000;
             $previewDoc=new \DOMDocument();
@@ -492,6 +509,8 @@ class IndexController extends AbstractActionController
                     $iframe->parentNode->replaceChild($previewDoc->createComment('PDF attachment represented by native media'),$iframe);
                 }
             }
+            $imageFallbacks=$this->replaceNarrativeImages($previewNode,$host,true);
+            $b['external_images']=$imageFallbacks['external'];
             $b['html']=substr($previewDoc->saveHTML($previewNode),0,100000);
             $b['diagnostic_html']=self::diagnosticHtml($b['html']);
             $b['text']=trim($isMapBlock?$previewNode->textContent:$node->textContent);
@@ -502,6 +521,11 @@ class IndexController extends AbstractActionController
                 $b['unsupported_media'][]=['type'=>strtolower($unsupported->tagName),'title'=>trim($unsupported->getAttribute('title'))?:'Untitled media'];
             }
             $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img] | .//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
+            $mediaNodes=array_values(array_filter($mediaNodes,function($mediaNode) use ($host) {
+                if (strtolower($mediaNode->nodeName)==='iframe') return true;
+                if ($this->itemId($mediaNode->getAttribute('href'),$host)!==null) return true;
+                return $this->hasExhibitItemAncestor($mediaNode);
+            }));
             $captions=$this->attachmentCaptions($xp,$node,$mediaNodes);
             $b['format_warnings']=[];
             foreach ($mediaNodes as $index=>$mediaNode) {
@@ -541,7 +565,14 @@ class IndexController extends AbstractActionController
             }
             unset($attachment);
             foreach ($xp->query('.//img',$node) as $img) {
-                $b['images'][]=['src'=>self::diagnosticUrl($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
+                $anchor=$img->parentNode;
+                while ($anchor && !($anchor instanceof \DOMElement && strtolower($anchor->tagName)==='a')) $anchor=$anchor->parentNode;
+                $itemId=$anchor instanceof \DOMElement?$this->itemId($anchor->getAttribute('href'),$host):null;
+                if ($itemId!==null) {
+                    $b['images'][]=['src'=>self::diagnosticUrl($img->getAttribute('src')),'alt'=>$img->getAttribute('alt'),'hasAlt'=>$img->hasAttribute('alt')];
+                } elseif ($this->hasExhibitItemAncestor($img) || $this->hasSourceHostImageLink($anchor,$host)) {
+                    $b['ambiguous_images'][]=['alt'=>$img->getAttribute('alt'),'src'=>self::diagnosticUrl($img->getAttribute('src'))];
+                }
             }
             foreach ($xp->query('.//a[@href]',$node) as $a) {
                 $href=$a->getAttribute('href');
@@ -955,7 +986,10 @@ class IndexController extends AbstractActionController
         $this->lastMediaResolutions=[];
         $this->lastMapResolutions=[];
         if (!empty($preview['standalone_attachments'])) throw new \RuntimeException('A PDF attachment is outside a recognized content block; its item and caption cannot be resolved safely.');
-        $path = $this->validPage(parse_url($preview['url'],PHP_URL_PATH));
+        $sourcePath=parse_url($preview['url'],PHP_URL_PATH);
+        $path=preg_match('~^/exhibits/show/[A-Za-z0-9_%.-]+$~D',(string)$sourcePath)
+            ? $this->validExhibit($sourcePath)
+            : $this->validPage($sourcePath);
         $host=strtolower((string)parse_url($preview['url'],PHP_URL_HOST));
         $sourceRoot=strtolower((string)parse_url($preview['url'],PHP_URL_SCHEME)).'://'.$host;
         if (!preg_match('~^[a-z0-9][a-z0-9-]*\.omeka\.net$~D',$host)) throw new \RuntimeException('Invalid source host for media resolution.');
@@ -972,7 +1006,7 @@ class IndexController extends AbstractActionController
         foreach ($preview['blocks'] as $blockIndex=>$b) {
             try {
             if ($b['truncated']) throw new \RuntimeException('Source block exceeds the supported size limit.');
-            if (!preg_match('~\b(layout-file-text|layout-gallery|layout-text|layout-geolocation-map)\b~',$b['layout'],$layout)) {
+            if (!preg_match('~\b(layout-file-text|layout-file|layout-gallery|layout-text|layout-geolocation-map)\b~',$b['layout'],$layout)) {
                 throw new \RuntimeException('Unsupported source layout; inspect this block and preserve any interactive content manually before importing.');
             }
             $isMapLayout=$layout[1]==='layout-geolocation-map';
@@ -984,6 +1018,8 @@ class IndexController extends AbstractActionController
                 }
             }
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
+            if (!empty($b['ambiguous_images'])) throw new \RuntimeException('An image inside an archival item container or same-source link has no verified item association.');
+            if (!empty($b['external_images'])) $warnings[]=$this->blockDiagnostic($blockIndex+1,$b,'External narrative images were not downloaded and are represented by accessible disclosures; review the original page.');
             foreach ($b['embeds']??[] as $embed) {
                 if (!empty($embed['pdf_candidate'])) {
                     throw new \RuntimeException('Direct PDF recognition failed at '.$embed['pdf_stage'].': '.$embed['reason']);
@@ -1041,10 +1077,11 @@ class IndexController extends AbstractActionController
                         : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item);
                 }
                 $media=$resolution['media'];
+                $resolvedType=$resolution['type']??($a['type']??'image');
                 $attachments[]=['o:item'=>['o:id'=>$item->id()],'o:media'=>['o:id'=>$media->id()],'o:caption'=>$a['caption']];
-                $mediaResolutions[]=['type'=>$a['type']??'image','remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
+                $mediaResolutions[]=['type'=>$resolvedType,'remote_item_id'=>$remoteItemId,'local_item_id'=>(int)$item->id(),'media_id'=>(int)$media->id(),'method'=>$resolution['method']];
                 $this->lastMediaResolutions=$mediaResolutions;
-                if (($a['type']??'image')==='image' && !$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
+                if ($resolvedType==='image' && !$a['alt']) $warnings[]='Review alt text for item '.$item->id().'.';
             }
             $mediaBlock=['o:layout'=>'media','o:data'=>['layout'=>'','media_display'=>$layout[1]==='layout-gallery'?'thumbnail':'','thumbnail_type'=>$layout[1]==='layout-gallery'?'square':'large','show_title_option'=>'no_title'],'o:attachment'=>$attachments];
             $doc=new \DOMDocument(); $doc->loadHTML('<?xml encoding="UTF-8">'.$b['html'],LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
@@ -1107,7 +1144,7 @@ class IndexController extends AbstractActionController
             $substantiveContent=$substantiveContent || $sourceHasText || (bool)$attachments || $validEmbed;
             $textBlock=['o:layout'=>'html','o:data'=>['html'=>$html]];
             $settings=implode(' ',$b['settings']);
-            if ($layout[1]==='layout-file-text' && $attachments && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
+            if (in_array($layout[1],['layout-file-text','layout-file'],true) && $attachments && $hasText && preg_match('~(?:^|\s)(left|right)(?:\s|$)~',$settings,$side)) {
                 $pair=$side[1]==='right' ? [$this->gridBlock($textBlock,7,'1'),$this->gridBlock($mediaBlock,5)] : [$this->gridBlock($mediaBlock,5,'1'),$this->gridBlock($textBlock,7)];
                 array_push($blocks,...$pair);
             } elseif ($layout[1]==='layout-gallery') {
@@ -1179,7 +1216,8 @@ class IndexController extends AbstractActionController
         } catch (RemoteFileOwnershipException $e) {
             throw new MediaResolutionException('Missing media: Classic Files API returned a file associated with a different item.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         } catch (\RuntimeException|\JsonException $e) {
-            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic Files API unavailable)'];
+            if (count($media)===1 && !self::isPdfMedia($media[0])) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic Files API unavailable)'];
+            if (count($media)===1) throw new MediaResolutionException('Missing PDF media: Classic Files API metadata is unavailable, so an image derivative cannot verify a PDF original.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media),'pdf');
             throw new MediaResolutionException('Missing media: Classic Files API metadata is unavailable; multiple local media files cannot be resolved.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         }
         $imageIdentity=self::mediaUrlIdentity($imageUrl,$host);
@@ -1193,15 +1231,21 @@ class IndexController extends AbstractActionController
         }
         if (count($matched)>1) throw new MediaResolutionException('Ambiguous media: multiple Classic file records match this exhibition image.','ambiguous',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         if (!$matched) {
-            if (count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (no matching file metadata)'];
+            if (count($media)===1 && !self::isPdfMedia($media[0])) return ['media'=>$media[0],'method'=>'Single-media fallback (no matching file metadata)'];
+            if (count($media)===1) throw new MediaResolutionException('Missing PDF media: the image derivative has no matching Classic PDF original metadata.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media),'pdf');
             throw new MediaResolutionException('Missing media: no Classic file record matches this exhibition image.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media));
         }
         $file=$matched[0];
+        $remoteMime=strtolower((string)($file['mime_type']??''));
+        $remoteIsPdf=in_array($remoteMime,['application/pdf','application/x-pdf'],true);
+        if (count($media)===1 && self::isPdfMedia($media[0]) && !$remoteIsPdf) {
+            throw new MediaResolutionException('Unsupported PDF media: Classic file MIME metadata does not confirm the PDF original type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media),'pdf');
+        }
         $signals=[];
         if (isset($file['original_filename']) && is_string($file['original_filename'])) $signals[]=['value'=>$file['original_filename'],'filename'=>true];
         $originalUrls=$file['file_urls']['original']??null;
         foreach (self::fileUrlValues($originalUrls) as $url) $signals[]=['value'=>$url,'filename'=>false];
-        if (!$signals && count($media)===1) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic source metadata unavailable)'];
+        if (!$signals && count($media)===1 && !$remoteIsPdf && !self::isPdfMedia($media[0])) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic source metadata unavailable)'];
         $candidate=[];
         foreach ($media as $localMedia) {
             $source=method_exists($localMedia,'source')?(string)$localMedia->source():'';
@@ -1210,10 +1254,39 @@ class IndexController extends AbstractActionController
                 if (!$signal['filename'] && self::mediaUrlIdentity($source,$host)!==null && self::mediaUrlIdentity($source,$host)===self::mediaUrlIdentity($signal['value'],$host)) { $candidate[]=$localMedia; break; }
             }
         }
-        if (count($candidate)===1) return ['media'=>$candidate[0],'method'=>'Exact Classic file source match'];
+        if (count($candidate)===1) {
+            $localIsPdf=self::isPdfMedia($candidate[0]);
+            if ($remoteIsPdf && !$localIsPdf) {
+                throw new MediaResolutionException('Missing PDF media: Classic metadata identifies a PDF but the matched local media is not a verified PDF.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$candidate),'pdf');
+            }
+            if ($localIsPdf && !$remoteIsPdf) {
+                throw new MediaResolutionException('Unsupported PDF media: Classic file MIME metadata does not confirm the PDF original type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$candidate),'pdf');
+            }
+            return [
+                'media'=>$candidate[0],
+                'type'=>$remoteIsPdf?'pdf':'image',
+                'method'=>$remoteIsPdf?'Classic PDF original verified from file MIME and original source metadata':'Exact Classic file source match',
+            ];
+        }
         $candidateIds=array_map(fn($m)=>(int)$m->id(),count($candidate)?$candidate:$media);
-        if (count($candidate)>1) throw new MediaResolutionException('Ambiguous media: the Classic file source matches multiple local media files.','ambiguous',$localItemId,$candidateIds);
+        if (count($candidate)>1) {
+            throw new MediaResolutionException(
+                $remoteIsPdf?'Ambiguous PDF media: the Classic PDF file source matches multiple local media records.':'Ambiguous media: the Classic file source matches multiple local media files.',
+                'ambiguous',
+                $localItemId,
+                $candidateIds,
+                $remoteIsPdf?'pdf':'image'
+            );
+        }
+        if ($remoteIsPdf) {
+            throw new MediaResolutionException('Missing PDF media: the verified Classic PDF original has no exact matching local PDF source.','missing',$localItemId,$candidateIds,'pdf');
+        }
         throw new MediaResolutionException('Missing media: the matched Classic file has no source matching a local media file.','missing',$localItemId,$candidateIds);
+    }
+    private static function isPdfMedia($media): bool
+    {
+        return is_object($media) && method_exists($media,'mediaType')
+            && in_array(strtolower((string)$media->mediaType()),['application/pdf','application/x-pdf'],true);
     }
     private function resolvePdfMedia($host,$remoteItemId,$pdfUrl,$item)
     {
@@ -1726,23 +1799,22 @@ class IndexController extends AbstractActionController
     }
     private function attachmentCaptions(\DOMXPath $xp,\DOMNode $block,array $anchors): array
     {
-        $query='descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]';
-        $all=iterator_to_array($xp->query($query,$block)); $used=[]; $result=[];
+        $all=$this->captionContainers($xp,$block); $used=[]; $result=[];
         foreach ($anchors as $anchor) {
             $candidate=null;
             $next=$anchor->nextSibling;
             while ($next && !($next instanceof \DOMElement)) $next=$next->nextSibling;
             if ($next && !$xp->query('descendant-or-self::a[.//img] | descendant-or-self::iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$next)->length) {
-                $siblings=$xp->query($query,$next);
-                if ($siblings->length>1) { $result[]=null; continue; }
-                if ($siblings->length===1) $candidate=$siblings->item(0);
+                $siblings=$this->captionContainers($xp,$next);
+                if (count($siblings)>1) { $result[]=null; continue; }
+                if (count($siblings)===1) $candidate=$siblings[0];
             }
             if (!$candidate) {
                 $parent=$anchor->parentNode;
-                $near=$xp->query($query,$parent);
+                $near=$this->captionContainers($xp,$parent);
                 if ($xp->query('.//a[@href][.//img] | .//iframe[not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$parent)->length===1) {
-                    if ($near->length>1) { $result[]=null; continue; }
-                    if ($near->length===1) $candidate=$near->item(0);
+                    if (count($near)>1) { $result[]=null; continue; }
+                    if (count($near)===1) $candidate=$near[0];
                 }
             }
             if ($candidate) {
@@ -1759,6 +1831,81 @@ class IndexController extends AbstractActionController
             }
         }
         return $result;
+    }
+    private function captionContainers(\DOMXPath $xp,\DOMNode $root): array
+    {
+        $query='descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]';
+        $containers=[];
+        foreach ($xp->query($query,$root) as $caption) {
+            $text=html_entity_decode((string)$caption->textContent,ENT_QUOTES|ENT_HTML5,'UTF-8');
+            $text=preg_replace('/[\s\x{00a0}\x{00ad}\x{2007}\x{202f}\x{200b}\x{2060}\x{feff}]+/u','',$text);
+            if ($text!=='') $containers[]=$caption;
+        }
+        return $containers;
+    }
+    private function hasExhibitItemAncestor(\DOMNode $node): bool
+    {
+        for ($ancestor=$node;$ancestor instanceof \DOMElement;$ancestor=$ancestor->parentNode) {
+            if (preg_match('~(?:^|\s)(?:exhibit-item|exhibit-gallery-item)(?:\s|$)~',$ancestor->getAttribute('class'))) return true;
+        }
+        return false;
+    }
+    private function hasSourceHostImageLink($anchor,$host): bool
+    {
+        if (!$anchor instanceof \DOMElement || strtolower($anchor->tagName)!=='a') return false;
+        $parts=parse_url($anchor->getAttribute('href'));
+        if ($parts===false || isset($parts['user']) || isset($parts['pass']) || isset($parts['port'])) return false;
+        if (isset($parts['scheme']) && strtolower($parts['scheme'])!=='https') return false;
+        if (isset($parts['host'])) return strtolower($parts['host'])===strtolower($host);
+        return !isset($parts['scheme']) && isset($parts['path']) && $parts['path']!=='';
+    }
+    private function replaceNarrativeImages(\DOMNode $root,string $host,bool $allowArchival): array
+    {
+        $xp=new \DOMXPath($root->ownerDocument);
+        $images=iterator_to_array($xp->query('.//img',$root));
+        $external=[]; $ambiguous=[];
+        foreach ($images as $img) {
+            $anchor=$img->parentNode;
+            while ($anchor && !($anchor instanceof \DOMElement && strtolower($anchor->tagName)==='a')) $anchor=$anchor->parentNode;
+            $itemId=$anchor instanceof \DOMElement?$this->itemId($anchor->getAttribute('href'),$host):null;
+            if ($itemId!==null) {
+                if ($allowArchival) continue;
+                $ambiguous[]=['description'=>'An archival image is outside a supported attachment block.'];
+                continue;
+            }
+            if ($this->hasExhibitItemAncestor($img) || $this->hasSourceHostImageLink($anchor,$host)) {
+                $ambiguous[]=['description'=>'An image has a same-source archival link but no verified item association.'];
+                continue;
+            }
+            $description=trim($img->getAttribute('alt'));
+            if ($description==='') $description=trim($img->getAttribute('title'));
+            $fallback=$description!==''
+                ? 'External image not imported: '.$description.'.'
+                : 'External image not imported; consult the original page for its visual content.';
+            $external[]=['description'=>$description!==''?$description:'No descriptive alternative text was provided.'];
+            $span=$root->ownerDocument->createElement('span');
+            $span->appendChild($root->ownerDocument->createTextNode($fallback));
+            if ($img->parentNode) $img->parentNode->replaceChild($span,$img);
+        }
+        return ['external'=>$external,'ambiguous'=>$ambiguous];
+    }
+    private function landingNarrativeHtml(\DOMNode $sourceRoot,string $title,string $host,array $context,array &$warnings,array &$externalImages): string
+    {
+        $root=$sourceRoot->cloneNode(true);
+        $xp=new \DOMXPath($root->ownerDocument);
+        $chrome=$xp->query('.//nav | .//header | .//footer | .//*[@role="navigation"] | .//*[@id="exhibit-pages" or @id="exhibit-page-navigation" or @id="exhibit-page-nav" or @id="exhibit-nav-prev" or @id="exhibit-nav-next"] | .//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-page-nav ") or contains(concat(" ",normalize-space(@class)," ")," exhibit-page-navigation ") or contains(concat(" ",normalize-space(@class)," ")," pagination ")]',$root);
+        foreach (iterator_to_array($chrome) as $node) if ($node->parentNode) $node->parentNode->removeChild($node);
+        foreach (iterator_to_array($xp->query('.//h1 | .//h2',$root)) as $heading) {
+            if (trim(preg_replace('/\s+/u',' ',$heading->textContent))===trim(preg_replace('/\s+/u',' ',$title)) && $heading->parentNode) {
+                $heading->parentNode->removeChild($heading);
+            }
+        }
+        $imageResults=$this->replaceNarrativeImages($root,$host,false);
+        if ($imageResults['ambiguous']) throw new \RuntimeException($imageResults['ambiguous'][0]['description']);
+        $externalImages=$imageResults['external'];
+        $html='';
+        foreach ($root->childNodes as $child) $html.=$this->safeText($child,$context,$warnings);
+        return $html;
     }
     private function mediaItemIdForNode(\DOMXPath $xp,\DOMNode $node,\DOMNode $block,$host)
     {

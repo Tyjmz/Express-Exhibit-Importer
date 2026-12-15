@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Support the explicit Classic `layout-file` structure using existing image/PDF attachment extraction and native Omeka S media blocks; preserve mixed-media source order and caption associations. Classify JPEG derivatives backed by verified PDF Classic MIME/original metadata as native PDF media, while missing local PDFs remain blocked.
+- Distinguish external narrative images from linked Classic item attachments. Replace external images in place with accessible, explicit no-download disclosures, preserve surrounding text/captions/order, and block same-source archival-looking images without verified item associations. No external fetch domains or download behavior were added.
+- Ignore semantically empty attachment-caption containers, including blank, whitespace-only, and nonbreaking-space paragraphs, while continuing to block multiple substantive or otherwise ambiguous captions.
+- Extract supported landing narratives with formatting and credits while excluding common site chrome and child-page navigation; disclose external images and improve the diagnostic for exhibitions that appear structurally empty without increasing the 12-page batch limit.
+- Confirmed existing native Omeka S page/media blocks, Classic Importer item mapping, and exact PDF/PdfEmbed verification. This checkout has no local-original checksum verification mechanism; identical or duplicate media candidates therefore remain ambiguous and blocked rather than being treated as interchangeable. Missing archival media remains outside scope.
+- Added sanitized synthetic regression coverage. Omeka S runtime and Mapping integration verification remain outstanding.
 - Stop source operations on HTTP 429, report Retry-After and retry guidance, enforce future retry times in the current administrator session, and pace source requests without long sleeps. Reuse successful page responses within an operation while retaining fresh creation-stage revalidation and fingerprint checks. Synthetic tests only; Omeka runtime verification remains outstanding.
 - Distinguish newly blocked batch revalidation from a changed fingerprint, show current page errors, and continue to block creation in both cases.
 - Stabilize the batch fingerprint when signing parameters rotate on unsupported HTTPS iframe sources without changing embed validation, administrator review, or fingerprinting of persisted links and content.
