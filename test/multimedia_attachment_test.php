@@ -973,13 +973,29 @@ try {
 } catch (RuntimeException $e) {
     multimediaCheck(str_contains($e->getMessage(),'content order cannot be preserved safely'),'an object after narrative in the same block is blocked rather than reordered');
 }
-[$standaloneObject]=objectFixtureController();
-$standaloneObject->html=str_replace('</div>'."\n".'</body>','<object type="image/svg+xml" data="https://example.invalid/a.svg"></object></div>'."\n".'</body>',$standaloneObject->html);
-try {
-    multimediaPlan($standaloneObject);
-    throw new RuntimeException('FAIL: standalone object was ignored');
-} catch (RuntimeException $e) {
-    multimediaCheck(str_contains($e->getMessage(),'outside a recognized content block'),'standalone objects cannot be silently discarded');
+foreach (["LF"=>"\n","CRLF"=>"\r\n"] as $lineEndingName=>$lineEnding) {
+    [$standaloneObject]=objectFixtureController();
+    $lfFixture=str_replace(["\r\n","\r"],"\n",$standaloneObject->html);
+    $standaloneObject->html=str_replace("\n",$lineEnding,$lfFixture);
+    [, $baselinePlan]=multimediaPlan($standaloneObject);
+    multimediaCheck(array_column($baselinePlan['blocks'],'o:layout')===['pageTitle','media','html','media'] && array_column($baselinePlan['media_resolutions'],'remote_item_id')===[42,110,109,108],$lineEndingName.' fixture preserves verified PDF and gallery extraction');
+    $insertions=0;
+    $modified=preg_replace_callback('~</div>(\r\n|\n|\r)</body>~',fn($match)=>'<object type="image/svg+xml" data="https://example.invalid/a.svg"></object></div>'.$match[1].'</body>',$standaloneObject->html,-1,$insertions);
+    multimediaCheck(is_string($modified) && $insertions===1,$lineEndingName.' fixture contains one standalone object insertion point');
+    $standaloneObject->html=$modified;
+    $doc=new DOMDocument();
+    $doc->loadHTML('<?xml encoding="UTF-8">'.$modified,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+    $xpath=new DOMXPath($doc);
+    multimediaCheck($xpath->query('//*[@id="exhibit-blocks"]/object[@type="image/svg+xml"]')->length===1,$lineEndingName.' fixture contains the object outside all content blocks');
+    $standalonePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($standaloneObject,'example.omeka.net','/exhibits/show/synthetic/multimedia','https://example.omeka.net');
+    multimediaCheck(count($standalonePreview['standalone_attachments'])===1 && $standalonePreview['standalone_attachments'][0]['type']==='object',$lineEndingName.' standalone object is detected in preflight');
+    $failure=null;
+    try {
+        (new ReflectionMethod(IndexController::class,'plan'))->invoke($standaloneObject,$standalonePreview);
+    } catch (RuntimeException $e) {
+        $failure=$e;
+    }
+    multimediaCheck($failure!==null && str_contains($failure->getMessage(),'outside a recognized content block'),$lineEndingName.' standalone objects cannot be silently discarded');
 }
 [$landingObject]=objectFixtureController();
 $landingObject->pages=['/exhibits/show/synthetic'=>$landingObject->html.'<a href="/exhibits/show/synthetic/album">Album</a>', '/exhibits/show/synthetic/album'=>'<h1>Album</h1><div id="exhibit-blocks"><div class="exhibit-block layout-text"><p>Text.</p></div></div>'];
