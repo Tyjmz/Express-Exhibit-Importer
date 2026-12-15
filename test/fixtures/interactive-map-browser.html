@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>Interactive map browser regression</title>
+<link rel="stylesheet" href="../../asset/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="../../asset/css/interactive-map.css">
+<script defer src="../../asset/vendor/leaflet/leaflet.js"></script>
+<script defer src="../../asset/js/interactive-map.js"></script>
+<script defer src="interactive-map-browser.js"></script>
+</head><body>
+<p id="result">Running browser regression...</p>
+<section class="eei-interactive-map" aria-label="Interactive map and locations">
+<p class="eei-map-unavailable">Interactive map unavailable. Locations are listed below.</p>
+<div id="eei-map-1" class="eei-map-canvas" hidden role="region" aria-label="Map of locations"></div>
+<p>Map tiles may be unavailable; the location list remains accessible.</p>
+<ol class="eei-map-locations">
+<li data-latitude="40" data-longitude="-120"><button type="button" class="eei-map-focus" aria-controls="eei-map-1" hidden>Show One on map</button><div class="eei-location-content"><h3><a href="/item/1">One</a></h3><p>First caption</p></div></li>
+<li data-latitude="40" data-longitude="-120"><button type="button" class="eei-map-focus" aria-controls="eei-map-1" hidden>Show Two on map</button><div class="eei-location-content"><h3><a href="/item/2">Two</a></h3><p>Second caption</p></div></li>
+<li data-latitude="40" data-longitude="-120"><button type="button" class="eei-map-focus" aria-controls="eei-map-1" hidden>Show Three on map</button><div class="eei-location-content"><h3><a href="/item/3">Three</a></h3><p>Third caption</p></div></li>
+</ol></section></body></html>

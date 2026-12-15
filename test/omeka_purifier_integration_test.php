@@ -14,12 +14,18 @@ namespace Laminas\View\Renderer {
         public function partial($template,$vars) {
             extract($vars);
             ob_start();
-            include getenv('OMEKA_SOURCE_DIR').'/application/view/'.$template.'.phtml';
+            $path=$template==='common/block-layout/eei-map'
+                ? __DIR__.'/../view/'.$template.'.phtml'
+                : getenv('OMEKA_SOURCE_DIR').'/application/view/'.$template.'.phtml';
+            include $path;
             return ob_get_clean();
         }
     }
 }
-namespace Omeka\Stdlib { class ErrorStore {} }
+namespace Omeka\Stdlib { class ErrorStore {
+    public $errors=[];
+    public function addError($key,$message) { $this->errors[$key][]=$message; }
+} }
 namespace Omeka\Site\BlockLayout {
     abstract class AbstractBlockLayout {}
     interface TemplateableBlockLayoutInterface {}
@@ -41,7 +47,11 @@ namespace Omeka\Api\Representation {
     class SitePageBlockRepresentation {
         private $block;
         public function __construct($block) { $this->block=$block; }
+        public function id() { return 123; }
         public function dataValue($name,$default=null) { return $this->block->getData()[$name]??$default; }
+        public function data() { return $this->block->getData(); }
+        public function attachments() { return array_map(fn($attachment)=>new \TestMapAttachment($attachment),$this->block->getAttachments()->toArray()); }
+        public function page() { return new class { public function site() { return new class { public function slug() { return 'synthetic'; } }; } }; }
     }
 }
 namespace Omeka\Entity {
@@ -55,12 +65,16 @@ namespace Omeka\Entity {
     }
     class SiteBlockAttachment {
         private $caption;
+        private $item;
+        private $media;
         public function setBlock($block) {}
-        public function setItem($item) {}
-        public function setMedia($media) {}
+        public function setItem($item) { $this->item=$item; }
+        public function setMedia($media) { $this->media=$media; }
         public function setCaption($caption) { $this->caption=$caption; }
         public function setPosition($position) {}
         public function getCaption() { return $this->caption; }
+        public function getItem() { return $this->item; }
+        public function getMedia() { return $this->media; }
     }
 }
 namespace {
@@ -101,6 +115,13 @@ class TestRenderedAttachment {
     public function media() { return null; }
     public function caption() { return $this->representation->caption(); }
 }
+class TestMapAttachment {
+    private $attachment;
+    public function __construct($attachment) { $this->attachment=$attachment; }
+    public function item() { return $this->attachment->getItem(); }
+    public function media() { return $this->attachment->getMedia(); }
+    public function caption() { return $this->attachment->getCaption(); }
+}
 
 $omeka=getenv('OMEKA_SOURCE_DIR');
 $htmlPurifier=getenv('HTMLPURIFIER_SOURCE_DIR');
@@ -113,6 +134,7 @@ require $omeka.'/application/src/Stdlib/HtmlPurifier.php';
 require $omeka.'/application/src/Site/BlockLayout/Html.php';
 require $omeka.'/application/src/Api/Adapter/SitePageAdapter.php';
 require $omeka.'/application/src/Api/Representation/SiteBlockAttachmentRepresentation.php';
+require __DIR__.'/../src/Site/BlockLayout/InteractiveMap.php';
 require __DIR__.'/caption_content_test.php';
 
 $purifier=new \Omeka\Stdlib\HtmlPurifier(true);
@@ -141,6 +163,45 @@ $mediaRendered=$renderer->partial('common/block-layout/file',[
     'showTitleOption'=>'no_title',
 ]);
 captionCheck(str_contains($mediaRendered,$caption),'Omeka media block template renders the hydrated caption');
+$mapItem=new class {
+    public $media;
+    public function getId() { return 700; }
+    public function id() { return 700; }
+    public function siteUrl($slug) { return '/s/'.$slug.'/item/700'; }
+    public function getMedia() { return new class($this->media) {
+        private $media;
+        public function __construct($media) { $this->media=$media; }
+        public function get($id) { return $id===501?$this->media:null; }
+    }; }
+};
+$mapItem->media=new class($mapItem) {
+    private $item;
+    public function __construct($item) { $this->item=$item; }
+    public function getItem() { return $this->item; }
+    public function item() { return $this->item; }
+    public function thumbnailUrl($type) { return '/local/square/501.jpg'; }
+    public function hasThumbnails() { return true; }
+    public function mediaType() { return 'image/jpeg'; }
+    public function id() { return 501; }
+};
+$services->itemAdapter=new class($mapItem) {
+    private $item;
+    public function __construct($item) { $this->item=$item; }
+    public function findEntity($id) { return $this->item; }
+};
+$mapEntity=new \Omeka\Entity\SitePageBlock(['markers'=>[['title'=>'Synthetic <title>','latitude'=>40.0,'longitude'=>-120.0,'alt'=>'Synthetic image']]]);
+$mapAttachment=[['o:item'=>['o:id'=>700],'o:media'=>['o:id'=>501],'o:caption'=>'<p>Safe caption<script>alert(1)</script></p>']];
+captionCheck($hydrate->invoke($adapter,$mapAttachment,$mapEntity,new \Omeka\Stdlib\ErrorStore()),'Omeka hydrates map attachments');
+$mapLayout=new \ExpressExhibitImporter\Site\BlockLayout\InteractiveMap();
+$mapErrors=new \Omeka\Stdlib\ErrorStore();
+$mapLayout->onHydrate($mapEntity,$mapErrors);
+captionCheck(!$mapErrors->errors,'valid imported map data and attachment are accepted');
+$mapRendered=$mapLayout->render($renderer,new \Omeka\Api\Representation\SitePageBlockRepresentation($mapEntity));
+captionCheck(str_contains($mapRendered,'/s/synthetic/item/700') && str_contains($mapRendered,'/local/square/501.jpg') && str_contains($mapRendered,'Synthetic &lt;title&gt;') && str_contains($mapRendered,'<p>Safe caption</p>') && !str_contains($mapRendered,'<script>'),'map renders local links, thumbnail and purified caption without executing marker HTML');
+$mapEntity->getAttachments()->values[0]->setMedia(null);
+$mapErrors=new \Omeka\Stdlib\ErrorStore();
+$mapLayout->onHydrate($mapEntity,$mapErrors);
+captionCheck(!empty($mapErrors->errors),'map hydration blocks a missing owned media attachment');
 $enabledPurifier=new \Omeka\Stdlib\HtmlPurifier(true);
 $enabledPurifier->getConfig()->set('Attr.EnableID',true);
 [$controller,$preview]=captionPreview($fixture,$enabledPurifier);

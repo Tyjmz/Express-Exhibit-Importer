@@ -1,0 +1,4 @@
+.eei-map-canvas { height: 28rem; max-width: 100%; }
+.eei-map-locations img { max-width: 10rem; height: auto; }
+.eei-map-locations > li { margin-bottom: 1.5rem; }
+.eei-interactive-map [hidden] { display: none; }

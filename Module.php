@@ -3,6 +3,7 @@ namespace ExpressExhibitImporter;
 use Omeka\Module\AbstractModule;
 use Laminas\Mvc\MvcEvent;
 require_once __DIR__ . '/src/Controller/IndexController.php';
+require_once __DIR__ . '/src/Site/BlockLayout/InteractiveMap.php';
 class Module extends AbstractModule
 {
     public function getConfig() { return include __DIR__ . '/config/module.config.php'; }

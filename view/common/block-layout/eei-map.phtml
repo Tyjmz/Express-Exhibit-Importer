@@ -1,0 +1,35 @@
+<?php
+$escape=fn($value)=>htmlspecialchars((string)$value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+$siteSlug=$block->page()->site()->slug();
+$mapId='eei-map-'.$block->id();
+?>
+<section class="eei-interactive-map" aria-label="Interactive map and locations">
+    <p class="eei-map-unavailable">Interactive map unavailable. Locations are listed below.</p>
+    <div id="<?= $escape($mapId) ?>" class="eei-map-canvas" hidden role="region" aria-label="Map of locations"></div>
+    <p>Map tiles may be unavailable; the location list remains accessible.</p>
+    <ol class="eei-map-locations">
+    <?php foreach ($markers as $index=>$marker):
+        $attachment=$attachments[$index];
+        $item=$attachment->item();
+        $media=$attachment->media();
+        $owner=$media?$media->item():null;
+        $available=$item && $media && $owner && $owner->id()===$item->id()
+            && str_starts_with(strtolower((string)$media->mediaType()),'image/') && $media->hasThumbnails();
+    ?>
+        <li data-latitude="<?= $escape($marker['latitude']) ?>" data-longitude="<?= $escape($marker['longitude']) ?>">
+            <button type="button" class="eei-map-focus" aria-controls="<?= $escape($mapId) ?>" hidden>Show <?= $escape($marker['title']) ?> on map</button>
+            <div class="eei-location-content">
+                <?php if ($available): ?>
+                <h3><a href="<?= $escape($item->siteUrl($siteSlug)) ?>"><?= $escape($marker['title']) ?></a></h3>
+                <a href="<?= $escape($item->siteUrl($siteSlug)) ?>"><img src="<?= $escape($media->thumbnailUrl('square')) ?>" alt="<?= $escape($marker['alt']) ?>"></a>
+                <?php else: ?>
+                <h3><?= $escape($marker['title']) ?></h3>
+                <p>The associated item or photograph is unavailable.</p>
+                <?php endif; ?>
+                <?php if ($attachment->caption()): ?><div class="eei-map-caption"><?= $attachment->caption() ?></div><?php endif; ?>
+                <p>Latitude <?= $escape($marker['latitude']) ?>, longitude <?= $escape($marker['longitude']) ?></p>
+            </div>
+        </li>
+    <?php endforeach; ?>
+    </ol>
+</section>
