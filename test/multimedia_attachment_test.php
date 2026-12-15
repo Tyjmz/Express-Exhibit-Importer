@@ -12,6 +12,11 @@ namespace Laminas\Session { class Container {
     public function __set($key,$value) { self::$values[$key]=$value; }
     public function __unset($key) { unset(self::$values[$key]); }
 } }
+namespace Omeka\File\Store { class Local {
+    private $path;
+    public function __construct($path) { $this->path=$path; }
+    public function getLocalPath($path) { return $this->path.'/'.$path; }
+} }
 namespace {
 require_once __DIR__.'/../src/Controller/IndexController.php';
 
@@ -206,12 +211,28 @@ function pdfRecord($mime='application/pdf',$filename='synthetic-document.pdf',$u
     return ['id'=>$id,'item'=>['id'=>$item],'mime_type'=>$mime,'original_filename'=>$filename,'file_urls'=>['original'=>$url]];
 }
 class ObjectFixtureDatabase extends MultimediaDatabase {
+    public $filenameCandidates=[];
+    public $candidateMappings=[];
+    public $candidateOwners=[];
     public function fetchAllAssociative($sql,$params) {
+        if (str_contains($sql,'m.source = ?')) return $this->filenameCandidates;
+        if (str_contains($sql,'r.item_id = ?') && isset($this->candidateMappings[$params[0]])) return $this->candidateMappings[$params[0]];
         if (str_contains($sql,'remote_type = ?') && !str_contains($sql,'r.item_id = ?')) {
+            if (isset($this->candidateOwners[$params[3]])) return $this->candidateOwners[$params[3]];
             return isset($params[3]) && in_array($params[3],[110,109,108],true) ? [['item_id'=>600+$params[3]]] : [];
         }
         return parent::fetchAllAssociative($sql,$params);
     }
+}
+class ChecksumFixtureMedia extends MultimediaMedia {
+    public $fileName;
+    public $hash;
+    public $length;
+    public $original=true;
+    public function filename() { return $this->fileName; }
+    public function sha256() { return $this->hash; }
+    public function size() { return $this->length; }
+    public function hasOriginal() { return $this->original; }
 }
 class ObjectFixtureApi {
     public $items=[];
@@ -256,6 +277,21 @@ function objectFixtureController() {
     }
     $controller->html=file_get_contents(__DIR__.'/fixtures/pdf-object-gallery.html');
     return [$controller,$db,$api];
+}
+function checksumFixtureController($root,$bytes) {
+    [$controller,$db,$api]=objectFixtureController();
+    $pdf='https://storage.example.invalid/archive/files/album.pdf';
+    $filename='Synthetic album.pdf';
+    $db->localPdfCandidates=[];
+    $db->filenameCandidates=[['media_id'=>1903,'item_id'=>700,'source'=>$filename,'media_type'=>'application/pdf']];
+    $db->candidateMappings[700]=[['remote_id'=>42]];
+    $db->candidateOwners[42]=[['item_id'=>700]];
+    $media=new ChecksumFixtureMedia(1903,$filename,$api->items[700],'application/pdf');
+    $media->fileName='synthetic.pdf'; $media->hash=hash('sha256',$bytes); $media->length=strlen($bytes);
+    $api->items[700]->setMedia([$media]);
+    $controller->recordsByItem[42]=[array_merge(pdfRecord('application/pdf',$filename,$pdf,42,901),['stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes)])];
+    (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($controller,new \Omeka\File\Store\Local($root));
+    return [$controller,$db,$api,$media];
 }
 
 $archive=IndexController::validateEmbedUrl('https://archive.org/embed/synthetic-video-identifier');
@@ -869,6 +905,156 @@ multimediaCheck(!str_contains(json_encode($objectPreview),'SIGNATURE_VALUE') && 
 multimediaCheck($objectController->queries===['/api/files?item=42&page=1&per_page=50','/api/files?item=110&page=1&per_page=50','/api/files?item=109&page=1&per_page=50','/api/files?item=108&page=1&per_page=50'],'only source Files API metadata is queried, never the object URL');
 $mappingQueries=array_values(array_filter($objectDb->queries,fn($query)=>str_contains($query[0],'r.item_id = ?')));
 multimediaCheck(count($mappingQueries)===1 && $mappingQueries[0][1]===[700,'https://example.omeka.net/api','https://example.omeka.net/api/','item'],'object PDF parent mapping is scoped to its exact local item and source endpoint');
+
+$checksumRoot=tempnam(sys_get_temp_dir(),'eei-pdf-');
+if ($checksumRoot===false || !unlink($checksumRoot) || !mkdir($checksumRoot) || !mkdir($checksumRoot.'/original')) throw new RuntimeException('Cannot create isolated PDF checksum test directory.');
+$checksumBytes="%PDF-1.4\nSynthetic checksum fixture.\n%%EOF\n";
+$checksumPath=$checksumRoot.'/original/synthetic.pdf';
+if (file_put_contents($checksumPath,$checksumBytes)!==strlen($checksumBytes)) throw new RuntimeException('Cannot create isolated PDF checksum fixture.');
+try {
+    $fingerprints=[];
+    foreach (["LF"=>"\n","CRLF"=>"\r\n"] as $lineName=>$ending) {
+        [$checksumController]=checksumFixtureController($checksumRoot,$checksumBytes);
+        $checksumController->html=str_replace("\n",$ending,str_replace(["\r\n","\r"],"\n",$checksumController->html));
+        [$checksumPreview,$checksumPlan]=multimediaPlan($checksumController);
+        multimediaCheck(array_column($checksumPlan['media_resolutions'],'remote_item_id')===[42,110,109,108] && array_column($checksumPlan['media_resolutions'],'media_id')===[1903,2110,2109,2108],$lineName.' filename-backed object resolves through verified Classic and local checksums');
+        multimediaCheck(str_contains($checksumPlan['media_resolutions'][0]['method'],'legacy MD5') && $checksumPlan['blocks'][1]['o:attachment'][0]['o:caption']==='<p>Synthetic album caption.</p>' && array_column($checksumPlan['blocks'],'o:layout')===['pageTitle','media','html','media'],$lineName.' fallback retains caption, narrative and gallery order');
+        multimediaCheck(!str_contains(json_encode($checksumPreview),'SIGNATURE_VALUE'),$lineName.' checksum preview excludes signing credentials');
+        $fingerprints[$lineName]=$checksumPlan['fingerprint'];
+    }
+    [$checksumRotated]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $checksumRotated->html=str_replace('SIGNATURE_VALUE','ROTATED_SIGNATURE',$checksumRotated->html);
+    [, $rotatedChecksumPlan]=multimediaPlan($checksumRotated);
+    $currentEnding=str_contains($checksumRotated->html,"\r\n")?'CRLF':'LF';
+    multimediaCheck($rotatedChecksumPlan['fingerprint']===$fingerprints[$currentEnding],'rotating object signatures do not change checksum plan fingerprint');
+    [$checksumBatch]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $checksumBatch->pages=[
+        '/exhibits/show/synthetic'=>'<h1>Synthetic exhibit</h1><div id="content"><p>Introduction.</p><a href="/exhibits/show/synthetic/album">Album</a></div>',
+        '/exhibits/show/synthetic/album'=>$checksumBatch->html,
+    ];
+    $checksumBatchMethod=new ReflectionMethod(IndexController::class,'batchPlan');
+    $reviewedChecksumBatch=$checksumBatchMethod->invoke($checksumBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+    multimediaCheck(!$reviewedChecksumBatch['blocked'],'checksum-backed batch preflight is reviewable');
+    $changedBytes=str_replace('fixture','changed',$checksumBytes);
+    if (file_put_contents($checksumPath,$changedBytes)!==strlen($changedBytes)) throw new RuntimeException('Cannot update isolated PDF checksum fixture.');
+    [$changedChecksum]=checksumFixtureController($checksumRoot,$changedBytes);
+    [, $changedChecksumPlan]=multimediaPlan($changedChecksum);
+    multimediaCheck($changedChecksumPlan['fingerprint']!==$fingerprints[$currentEnding],'changed verified file bytes change the preflight fingerprint');
+    [$changedChecksumBatch]=checksumFixtureController($checksumRoot,$changedBytes);
+    $changedChecksumBatch->pages=$checksumBatch->pages;
+    $revalidatedChecksumBatch=$checksumBatchMethod->invoke($changedChecksumBatch,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1);
+    try {
+        (new ReflectionMethod(IndexController::class,'assertBatchReady'))->invoke(null,$revalidatedChecksumBatch,$reviewedChecksumBatch['fingerprint']);
+        throw new RuntimeException('Expected changed checksum evidence to block creation');
+    } catch (RuntimeException $e) {
+        multimediaCheck(str_contains($e->getMessage(),'Preflight changed'),'creation revalidation rejects changed checksum evidence');
+    }
+    if (file_put_contents($checksumPath,$checksumBytes)!==strlen($checksumBytes)) throw new RuntimeException('Cannot restore isolated PDF checksum fixture.');
+    [$duplicateCandidate,$duplicateDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $duplicateDb->filenameCandidates[]=['media_id'=>1904,'item_id'=>700,'source'=>'Synthetic album.pdf','media_type'=>'application/pdf'];
+    try { multimediaPlan($duplicateCandidate); throw new RuntimeException('Expected duplicate local filenames to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'duplicate local filenames'),'duplicate local filenames are blocked'); }
+    [$duplicateVerified,$duplicateVerifiedDb,$duplicateVerifiedApi]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $duplicateVerifiedDb->filenameCandidates[]=['media_id'=>1904,'item_id'=>701,'source'=>'Synthetic album.pdf','media_type'=>'application/pdf'];
+    $duplicateVerifiedDb->candidateMappings[701]=[['remote_id'=>43]];
+    $duplicateVerifiedDb->candidateOwners[43]=[['item_id'=>701]];
+    $duplicateItem=new MultimediaItem(701);
+    $duplicateMedia=new ChecksumFixtureMedia(1904,'Synthetic album.pdf',$duplicateItem,'application/pdf');
+    $duplicateMedia->fileName='synthetic.pdf'; $duplicateMedia->hash=hash('sha256',$checksumBytes); $duplicateMedia->length=strlen($checksumBytes);
+    $duplicateItem->setMedia([$duplicateMedia]); $duplicateVerifiedApi->items[701]=$duplicateItem;
+    $duplicateVerified->recordsByItem[43]=[array_merge($duplicateVerified->recordsByItem[42][0],['id'=>902,'item'=>['id'=>43]])];
+    multimediaFailure(fn()=>multimediaPlan($duplicateVerified),'ambiguous','multiple checksum-verified candidates are blocked across mapped items');
+    [$duplicateRemote]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $duplicateRemote->recordsByItem[42][]=array_merge($duplicateRemote->recordsByItem[42][0],['id'=>902,'file_urls'=>['original'=>'https://storage.example.invalid/archive/files/other.pdf']]);
+    try { multimediaPlan($duplicateRemote); throw new RuntimeException('Expected duplicate Classic filenames to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'ambiguous Classic filenames'),'duplicate remote filenames are blocked'); }
+    [$wrongMapping,$wrongMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $wrongMappingDb->candidateOwners[42]=[['item_id'=>701]];
+    try { multimediaPlan($wrongMapping); throw new RuntimeException('Expected incorrect parent mapping to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'reverse item mapping'),'incorrect parent mapping is blocked'); }
+    [$missingMapping,$missingMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $missingMappingDb->candidateMappings[700]=[];
+    try { multimediaPlan($missingMapping); throw new RuntimeException('Expected missing parent mapping to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'source-specific item mappings'),'missing parent mapping is blocked'); }
+    [$ambiguousMapping,$ambiguousMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $ambiguousMappingDb->candidateMappings[700]=[['remote_id'=>42],['remote_id'=>43]];
+    try { multimediaPlan($ambiguousMapping); throw new RuntimeException('Expected ambiguous parent mapping to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'source-specific item mappings'),'ambiguous parent mapping is blocked'); }
+    [$wrongRemoteOwner]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $wrongRemoteOwner->recordsByItem[42][0]['item']['id']=43;
+    try { multimediaPlan($wrongRemoteOwner); throw new RuntimeException('Expected incorrect remote parent to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'invalid parent item'),'incorrect Classic parent ownership is blocked'); }
+    [$badMd5]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $badMd5->recordsByItem[42][0]['authentication']=str_repeat('0',32);
+    try { multimediaPlan($badMd5); throw new RuntimeException('Expected incorrect MD5 to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'checksum verification failed'),'incorrect Classic MD5 is blocked'); }
+    [$badSha,,,$badShaMedia]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $badShaMedia->hash=str_repeat('0',64);
+    try { multimediaPlan($badSha); throw new RuntimeException('Expected incorrect SHA-256 to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'checksum verification failed'),'incorrect local SHA-256 is blocked'); }
+    [$badUrl]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $badUrl->recordsByItem[42][0]['file_urls']['original']='https://storage.example.invalid/archive/files/other.pdf';
+    multimediaFailure(fn()=>multimediaPlan($badUrl),'missing','filename and checksum cannot substitute for an exact Classic original URL');
+    [$badClassicMime]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $badClassicMime->recordsByItem[42][0]['mime_type']='image/jpeg';
+    try { multimediaPlan($badClassicMime); throw new RuntimeException('Expected wrong Classic MIME to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'Classic metadata'),'wrong Classic MIME is blocked'); }
+    [$missingDigest]=checksumFixtureController($checksumRoot,$checksumBytes);
+    unset($missingDigest->recordsByItem[42][0]['authentication']);
+    try { multimediaPlan($missingDigest); throw new RuntimeException('Expected missing checksum to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'Classic metadata'),'missing Classic checksum is blocked'); }
+    [$wrongSize,,,$wrongSizeMedia]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $wrongSizeMedia->length++;
+    try { multimediaPlan($wrongSize); throw new RuntimeException('Expected mismatched size to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'local ownership, MIME, size or SHA-256'),'mismatched local size is blocked'); }
+    [$missingFile,,,$missingFileMedia]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $missingFileMedia->fileName='absent.pdf';
+    try { multimediaPlan($missingFile); throw new RuntimeException('Expected missing PDF to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'file is missing'),'missing local original is blocked'); }
+    [$unsupportedStore]=checksumFixtureController($checksumRoot,$checksumBytes);
+    (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($unsupportedStore,new stdClass());
+    try { multimediaPlan($unsupportedStore); throw new RuntimeException('Expected unsupported store to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'requires the local Omeka file store'),'unsupported storage adapters are blocked'); }
+    [$tooMany,$tooManyDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $tooManyDb->filenameCandidates=array_fill(0,9,$tooManyDb->filenameCandidates[0]);
+    try { multimediaPlan($tooMany); throw new RuntimeException('Expected candidate limit to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'candidate limit'),'candidate count limit is enforced'); }
+    [$tooLarge]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $tooLarge->recordsByItem[42][0]['size']=33554433;
+    try { multimediaPlan($tooLarge); throw new RuntimeException('Expected size limit to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'oversized Classic metadata'),'file size limit is enforced'); }
+    [$overTime]=checksumFixtureController($checksumRoot,$checksumBytes);
+    (new ReflectionProperty(IndexController::class,'pdfFallbackStarted'))->setValue($overTime,hrtime(true)-31000000000);
+    try { multimediaPlan($overTime); throw new RuntimeException('Expected elapsed time limit to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'execution budget'),'execution time limit is enforced'); }
+    [$overBytes]=checksumFixtureController($checksumRoot,$checksumBytes);
+    (new ReflectionProperty(IndexController::class,'pdfFallbackBytes'))->setValue($overBytes,134217728);
+    try { multimediaPlan($overBytes); throw new RuntimeException('Expected byte limit to block'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'file read budget'),'aggregate read limit is enforced'); }
+    [$limitedChecksum]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $limitedChecksum->rateLimited=true;
+    try { multimediaPlan($limitedChecksum); throw new RuntimeException('Expected checksum source rate limit'); }
+    catch (\ExpressExhibitImporter\Controller\SourceRateLimitException $e) { multimediaCheck(count($limitedChecksum->queries)===1,'checksum fallback stops immediately on 429'); }
+    [$budgetController]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $budgetMethod=new ReflectionMethod(IndexController::class,'pdfFallbackRequestBudget');
+    $requests=0;
+    $syntheticRequest=function($host,$path,$ip) use (&$requests) {
+        ++$requests;
+        if ($requests===4) return ['status'=>200,'body'=>'[]'];
+        return ['status'=>302,'location'=>'/api/files?item=42&page='.($requests+1).'&per_page=50'];
+    };
+    try {
+        IndexController::fetchSource('example.omeka.net','/api/files?item=42&page=1&per_page=50',fn($host)=>'93.184.216.34',$syntheticRequest,fn()=>$budgetMethod->invoke($budgetController));
+        IndexController::fetchSource('example.omeka.net','/api/files?item=42&page=5&per_page=50',fn($host)=>'93.184.216.34',$syntheticRequest,fn()=>$budgetMethod->invoke($budgetController));
+        throw new RuntimeException('Expected HTTP request budget to block');
+    } catch (RuntimeException $e) {
+        multimediaCheck(str_contains($e->getMessage(),'source request budget') && $requests===8,'request budget counts redirect hops');
+    }
+} finally {
+    if (is_file($checksumPath)) unlink($checksumPath);
+    rmdir($checksumRoot.'/original');
+    rmdir($checksumRoot);
+}
 
 [$rotatedController]=objectFixtureController();
 $rotatedController->html=str_replace('SIGNATURE_VALUE','ROTATED_SIGNATURE',$rotatedController->html);
