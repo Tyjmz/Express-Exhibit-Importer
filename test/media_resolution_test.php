@@ -110,7 +110,7 @@ for ($i=0;$i<50;$i++) $filler[]=mediaRecord(1000+$i,'https://example.omeka.net/f
 $controller->pages[$page]=$filler;
 $controller->pages[$page2]=[
     mediaRecord(2001,'https://example.omeka.net/files/thumbnails/alpha-derived.jpg?signature=api-one','https://example.omeka.net/files/original/alpha-current-name.tif','https://archive.example.org/historical/alpha-original.tif'),
-    mediaRecord(2002,'https://example.omeka.net/files/thumbnails/beta-derived.jpg?signature=api-two','https://example.omeka.net/files/original/beta-current-name.tif','beta-local.jpg'),
+    mediaRecord(2002,'https://example.omeka.net/files/thumbnails/beta-derived.jpg?signature=api-two','https://example.omeka.net/files/original/beta-current-name.tif','https://local.example/archive/beta-local.jpg'),
     mediaRecord(2003,'https://example.omeka.net/files/thumbnails/gamma-derived.jpg?signature=api-three&width=200','https://example.omeka.net/files/original/gamma-current-name.tif','unrelated-historical-name.jpg'),
 ];
 $plan=planMedia($controller);
