@@ -1109,7 +1109,7 @@ class IndexController extends AbstractActionController
             if (!empty($b['unsupported_media'])) throw new \RuntimeException('Unsupported '.strtoupper($b['unsupported_media'][0]['type']).' attachment detected; review the original page because this content cannot be migrated safely.');
             foreach ($b['attachments'] as $attachment) {
                 if (array_key_exists('object_position_valid',$attachment)
-                    && (!$attachment['object_position_valid'] || $layout[1]!=='layout-file-text' || count($b['attachments'])!==1 || !empty($b['embeds']))) {
+                    && (!$attachment['object_position_valid'] || $layout[1]!=='layout-file-text' || !empty($b['embeds']))) {
                     throw new \RuntimeException('PDF object layout or content order cannot be preserved safely.');
                 }
             }
@@ -1409,18 +1409,28 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException('Unsupported PDF media: Classic file MIME metadata does not confirm the PDF original type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$media),'pdf');
         }
         $signals=[];
-        if (isset($file['original_filename']) && is_string($file['original_filename'])) $signals[]=['value'=>$file['original_filename'],'filename'=>true];
+        if (isset($file['original_filename']) && is_string($file['original_filename'])) {
+            $originalFilename=$file['original_filename'];
+            $filenameSignal=!preg_match('~^(?:https?:)?//~i',$originalFilename);
+            $signals[]=['value'=>$originalFilename,'filename'=>$filenameSignal];
+        }
         $originalUrls=$file['file_urls']['original']??null;
         foreach (self::fileUrlValues($originalUrls) as $url) $signals[]=['value'=>$url,'filename'=>false];
         if (!$signals && count($media)===1 && !$remoteIsPdf && !self::isPdfMedia($media[0])) return ['media'=>$media[0],'method'=>'Single-media fallback (Classic source metadata unavailable)'];
         $candidate=[];
+        $filenameCandidates=[];
         foreach ($media as $localMedia) {
             $source=method_exists($localMedia,'source')?(string)$localMedia->source():'';
             foreach ($signals as $signal) {
                 if ($signal['filename'] && self::sourceMatchesFilename($source,$signal['value'],$host)) { $candidate[]=$localMedia; break; }
                 if (!$signal['filename'] && self::mediaUrlIdentity($source,$host)!==null && self::mediaUrlIdentity($source,$host)===self::mediaUrlIdentity($signal['value'],$host)) { $candidate[]=$localMedia; break; }
             }
+            foreach ($signals as $signal) {
+                if ($signal['filename'] && self::sourceMatchesFilename($source,$signal['value'],$host)) { $filenameCandidates[]=$localMedia; break; }
+            }
         }
+        $filenameCandidates=array_values(array_unique($filenameCandidates,SORT_REGULAR));
+        $candidate=array_values(array_unique($candidate,SORT_REGULAR));
         if (count($candidate)===1) {
             $localIsPdf=self::isPdfMedia($candidate[0]);
             if ($remoteIsPdf && !$localIsPdf) {
@@ -1428,6 +1438,33 @@ class IndexController extends AbstractActionController
             }
             if ($localIsPdf && !$remoteIsPdf) {
                 throw new MediaResolutionException('Unsupported PDF media: Classic file MIME metadata does not confirm the PDF original type.','missing',$localItemId,array_map(fn($m)=>(int)$m->id(),$candidate),'pdf');
+            }
+            $localSource=method_exists($candidate[0],'source')?(string)$candidate[0]->source():'';
+            $localSourceUrlMatched=false;
+            foreach ($signals as $signal) {
+                if (!$signal['filename'] && self::mediaUrlIdentity($localSource,$host)!==null
+                    && self::mediaUrlIdentity($localSource,$host)===self::mediaUrlIdentity($signal['value'],$host)) {
+                    $localSourceUrlMatched=true;
+                    break;
+                }
+            }
+            if (!$localSourceUrlMatched && count($filenameCandidates)===1 && !$remoteIsPdf) {
+                try {
+                    $verified=$this->resolveMapImageByChecksum($host,$remoteItemId,$item,$media,$files,$file,$imageIdentity);
+                } catch (SourceRateLimitException|MapRequestLimitException $e) {
+                    throw $e;
+                } catch (MediaResolutionException $e) {
+                    throw $e;
+                } catch (\RuntimeException $e) {
+                    throw new MediaResolutionException(
+                        'Missing image media: filename-only Classic metadata could not be checksum verified.',
+                        'missing',
+                        $localItemId,
+                        [(int)$candidate[0]->id()],
+                        'image'
+                    );
+                }
+                return $verified;
             }
             return [
                 'media'=>$candidate[0],
@@ -1669,6 +1706,135 @@ class IndexController extends AbstractActionController
         }
         return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
     }
+    private function resolvePdfByFilenameAndChecksum($host,$source,$expectedRemoteItemId=null)
+    {
+        $this->checkPdfFallbackBudget();
+        if (!$this->fileStore instanceof \Omeka\File\Store\Local) {
+            throw new MediaResolutionException('Missing PDF media: filename-backed PDF metadata cannot be checksum verified without the local Omeka file store.','missing',0,[],'pdf');
+        }
+        $rows=$this->db->fetchAllAssociative(
+            'SELECT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id WHERE LOWER(m.media_type) IN (?, ?) AND m.source IS NOT NULL ORDER BY m.id LIMIT 9',
+            ['application/pdf','application/x-pdf']
+        );
+        $this->checkPdfFallbackBudget();
+        if (!is_array($rows) || count($rows)>8) {
+            throw new \RuntimeException(count($rows)>8?'PDF checksum fallback exceeded its local candidate limit.':'PDF checksum fallback returned invalid candidate metadata.');
+        }
+        $candidates=[];
+        foreach ($rows as $row) {
+            if (!isset($row['media_id'],$row['item_id'],$row['source'],$row['media_type'])
+                || !ctype_digit((string)$row['media_id']) || !ctype_digit((string)$row['item_id'])
+                || (int)$row['media_id']<1 || (int)$row['item_id']<1
+                || !in_array(strtolower((string)$row['media_type']),['application/pdf','application/x-pdf'],true)) {
+                throw new \RuntimeException('PDF filename/checksum candidate metadata is invalid.');
+            }
+            $sourceValue=(string)$row['source'];
+            $filename=null;
+            if (self::validPdfFilename($sourceValue)) {
+                $filename=$sourceValue;
+            } elseif (preg_match('~^(?:https?:)?//~i',$sourceValue)) {
+                $path=parse_url($sourceValue,PHP_URL_PATH);
+                if (is_string($path)) {
+                    $basename=rawurldecode(basename($path));
+                    if (self::validPdfFilename($basename)) $filename=$basename;
+                }
+            }
+            if ($filename===null) continue;
+            $mediaId=(int)$row['media_id'];
+            $itemId=(int)$row['item_id'];
+            if (isset($candidates[$mediaId]) || isset($candidates['item_'.$itemId])) continue;
+            $candidates[$mediaId]=['media_id'=>$mediaId,'item_id'=>$itemId,'filename'=>$filename];
+        }
+        if (!$candidates) {
+            throw new MediaResolutionException('Missing PDF media: no local filename-backed PDF candidates are available.','missing',0,[],'pdf');
+        }
+        $matches=[];
+        $this->pdfFallbackActive=true;
+        try {
+            foreach ($candidates as $candidate) {
+                $this->checkPdfFallbackBudget();
+                $itemId=(int)$candidate['item_id'];
+                $mediaId=(int)$candidate['media_id'];
+                $filename=$candidate['filename'];
+                $mappings=$this->db->fetchAllAssociative(
+                    'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                    [$itemId,$source.'/api',$source.'/api/','item']
+                );
+                $remoteIds=[];
+                foreach ($mappings as $mapping) {
+                    if (!isset($mapping['remote_id']) || !ctype_digit((string)$mapping['remote_id']) || (int)$mapping['remote_id']<1 || (int)$mapping['remote_id']>2147483647) {
+                        throw new \RuntimeException('PDF filename/checksum candidate has an invalid source mapping.');
+                    }
+                    $remoteIds[(int)$mapping['remote_id']]=true;
+                }
+                if (count($remoteIds)!==1) continue;
+                $remoteId=(int)array_key_first($remoteIds);
+                if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
+                $owners=$this->db->fetchAllAssociative(
+                    'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+                    [$source.'/api',$source.'/api/','item',$remoteId]
+                );
+                if (count($owners)!==1 || !isset($owners[0]['item_id']) || (string)$owners[0]['item_id']!==(string)$itemId) {
+                    throw new \RuntimeException('PDF filename/checksum candidate has missing or ambiguous reverse item ownership.');
+                }
+                $files=$this->remoteFiles($host,$remoteId);
+                $fileMatches=[];
+                foreach ($files as $file) {
+                    if (($file['original_filename']??null)!==$filename) continue;
+                    $fileMatches[]=$file;
+                }
+                if (count($fileMatches)>1) continue;
+                if (!$fileMatches) continue;
+                $file=$fileMatches[0];
+                $item=$this->api->read('items',$itemId)->getContent();
+                if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
+                $mediaMatches=[];
+                foreach ($item->media() as $media) {
+                    if ((int)$media->id()!==$mediaId) continue;
+                    $mediaMatches[]=$media;
+                }
+                if (count($mediaMatches)!==1) continue;
+                $media=$mediaMatches[0];
+                try {
+                    $this->verifyChecksumCandidate($media,$file,['application/pdf','application/x-pdf'],'PDF',$itemId,$filename);
+                } catch (\RuntimeException $e) {
+                    continue;
+                }
+                $evidence=hash('sha256',json_encode([
+                    $filename,$remoteId,(int)$file['id'],(int)$file['size'],
+                    strtolower($file['authentication']),$itemId,$mediaId,strtolower($media->sha256())
+                ],JSON_THROW_ON_ERROR));
+                $matches[]=[
+                    'item'=>$item,
+                    'media'=>$media,
+                    'remote_item_id'=>$remoteId,
+                    'method'=>'Verified Classic PDF original_filename, legacy MD5 and local SHA-256',
+                    'evidence_fingerprint'=>$evidence,
+                ];
+            }
+        } finally {
+            $this->pdfFallbackActive=false;
+        }
+        if (count($matches)>1) {
+            throw new MediaResolutionException(
+                'Ambiguous PDF media: multiple provenance-and-checksum-verified Classic PDF records exist.',
+                'ambiguous',
+                0,
+                array_values(array_unique(array_map(fn($match)=>(int)$match['media']->id(),$matches))),
+                'pdf'
+            );
+        }
+        if (!$matches) {
+            throw new MediaResolutionException(
+                'Missing PDF media: no local PDF record is unambiguously verified by Classic parent, filename, MIME, size and checksums.',
+                'missing',
+                0,
+                [],
+                'pdf'
+            );
+        }
+        return $matches[0];
+    }
     private function resolvePdfBySource($host,$pdfUrl,$source,$viewerUrl=null,$expectedRemoteItemId=null,$fallbackFilename=null)
     {
         $sourceInfo=self::describePdfSourceUrl($pdfUrl);
@@ -1694,6 +1860,18 @@ class IndexController extends AbstractActionController
             throw new MediaResolutionException('Ambiguous PDF media: multiple existing local PDF sources exactly match this embed URL.','ambiguous',count($localIds)===1?$localIds[0]:0,array_keys($candidates),'pdf');
         }
         if (!$candidates) {
+            if ($viewerInfo===null) {
+                try {
+                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$expectedRemoteItemId);
+                } catch (MediaResolutionException $e) {
+                    if ($e->status==='missing' && $e->mediaType==='pdf') {
+                        // Continue to the existing filename/object fallback below when it is applicable.
+                        if (!($fallbackFilename!==null && self::validPdfFilename($fallbackFilename))) throw $e;
+                    } else {
+                        throw $e;
+                    }
+                }
+            }
             if ($viewerInfo===null && $expectedRemoteItemId===null && self::validPdfFilename($fallbackFilename)) {
                 return $this->resolvePdfByChecksum($host,$sourceInfo['identity'],$source,$fallbackFilename);
             }

@@ -1608,5 +1608,109 @@ try {
 } catch (RuntimeException $e) {
     multimediaCheck(str_contains($e->getMessage(),'structurally empty') && str_contains($e->getMessage(),'Verify the source manually'),'empty exhibition diagnostic distinguishes an apparently empty exhibition from discovery uncertainty');
 }
+
+$pdfRoot=tempnam(sys_get_temp_dir(),'eei-prod-pdf-');
+if ($pdfRoot===false || !unlink($pdfRoot) || !mkdir($pdfRoot) || !mkdir($pdfRoot.'/original')) throw new RuntimeException('Cannot create isolated production-PDF checksum fixture.');
+$productionPdfBytes="%PDF-1.4\nJacinto production fixture.\n%%EOF\n";
+$pdfFilename='Jacinto_Rita_Barnum.pdf';
+if (file_put_contents($pdfRoot.'/original/whilkut.pdf',$productionPdfBytes)!==strlen($productionPdfBytes)) throw new RuntimeException('Cannot create production-PDF checksum fixture.');
+$pdfItem=new MultimediaItem(4244);
+$pdfMedia=new ChecksumFixtureMedia(4249,$pdfFilename,$pdfItem,'application/pdf');
+$pdfMedia->fileName='whilkut.pdf'; $pdfMedia->hash=hash('sha256',$productionPdfBytes); $pdfMedia->length=strlen($productionPdfBytes);
+$pdfItem->setMedia([$pdfMedia]);
+$pdfDb=new ObjectFixtureDatabase();
+$pdfDb->localPdfCandidates=[['media_id'=>4249,'item_id'=>4244,'source'=>$pdfFilename,'media_type'=>'application/pdf']];
+$pdfDb->pdfMappingsById=[4244=>[['remote_id'=>79]]];
+$pdfDb->itemMappingsById=[79=>[['item_id'=>4244]]];
+$pdfDb->candidateOwners[79]=[['item_id'=>4244]];
+$pdfApi=new ObjectFixtureApi();
+$pdfApi->items[4244]=$pdfItem;
+$pdfController=new MultimediaController($pdfDb,$pdfApi);
+$pdfController->records=[[
+    'id'=>82,'item'=>['id'=>79],'mime_type'=>'application/pdf','original_filename'=>$pdfFilename,
+    'stored'=>true,'size'=>strlen($productionPdfBytes),'authentication'=>hash('md5',$productionPdfBytes),
+    'file_urls'=>['original'=>'https://d1234567890.cloudfront.net/1fad4beedfaf9a434b74096132f52b22.pdf']
+]];
+$pdfController->html='<h1>Fall of the Whilkut</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"><iframe title="Additional Information" src="https://d1234567890.cloudfront.net/1fad4beedfaf9a434b74096132f52b22.pdf"></iframe><div class="exhibit-item-caption">Additional information.</div></div><p>Narrative.</p></div></div>';
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($pdfController,new \Omeka\File\Store\Local($pdfRoot));
+[$productionPdfPreview,$productionPdfPlan]=multimediaPlan($pdfController);
+$productionPdfMedia=array_values(array_filter($productionPdfPlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck(count($productionPdfPreview['blocks'][0]['attachments'])===1,'CloudFront PdfEmbed without an item link is extracted as a PDF attachment');
+multimediaCheck($productionPdfMedia[0]['o:attachment'][0]['o:item']['o:id']===4244 && $productionPdfMedia[0]['o:attachment'][0]['o:media']['o:id']===4249,'CloudFront PDF source resolves to the mapped local item and media by provenance and checksum');
+multimediaCheck(str_contains($productionPdfPlan['media_resolutions'][0]['method'],'MD5') && str_contains($productionPdfPlan['media_resolutions'][0]['method'],'SHA-256'),'filename-backed PDF resolution reports verified legacy MD5 and local SHA-256 evidence');
+
+$imageRoot=tempnam(sys_get_temp_dir(),'eei-prod-image-');
+if ($imageRoot===false || !unlink($imageRoot) || !mkdir($imageRoot) || !mkdir($imageRoot.'/original')) throw new RuntimeException('Cannot create isolated production-image checksum fixture.');
+$productionImageBytes='PNG fixture bytes';
+$imageFilename='UN Convention.png';
+if (file_put_contents($imageRoot.'/original/4c6e9701accc449.png',$productionImageBytes)!==strlen($productionImageBytes)) throw new RuntimeException('Cannot create production-image checksum fixture.');
+$imageItem=new MultimediaItem(4164);
+$imageMedia=new ChecksumFixtureMedia(4168,$imageFilename,$imageItem,'image/png');
+$imageMedia->fileName='4c6e9701accc449.png'; $imageMedia->hash=hash('sha256',$productionImageBytes); $imageMedia->length=strlen($productionImageBytes);
+$imageItem->setMedia([$imageMedia]);
+$imageDb=new ObjectFixtureDatabase();
+$imageDb->pdfMappingsById=[4164=>[['remote_id'=>39]]];
+$imageDb->itemMappingsById=[39=>[['item_id'=>4164]]];
+$imageDb->candidateOwners[39]=[['item_id'=>4164]];
+$imageApi=new ObjectFixtureApi();
+$imageApi->items[4164]=$imageItem;
+$imageController=new MultimediaController($imageDb,$imageApi);
+$imageController->records=[[
+    'id'=>30,'item'=>['id'=>39],'mime_type'=>'image/png','original_filename'=>$imageFilename,
+    'stored'=>true,'size'=>strlen($productionImageBytes),'authentication'=>hash('md5',$productionImageBytes),
+    'file_urls'=>[
+        'thumbnail'=>'https://d1234567890.cloudfront.net/4c6e9701/UN_Convention_derivative.jpg',
+        'original'=>'https://d1234567890.cloudfront.net/4c6e9701/original/UN_Convention.png'
+    ]
+]];
+$imageController->html='<h1>Defining Genocide</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left fullsize captions-center"><a class="download-file" href="/exhibits/show/genocide/item/39"><img class="full" src="https://d1234567890.cloudfront.net/4c6e9701/UN_Convention_derivative.jpg" alt="UN Convention"></a><div class="exhibit-item-caption">Convention text.</div></div><p>Archival narrative.</p></div></div>';
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($imageController,new \Omeka\File\Store\Local($imageRoot));
+[$directImagePreview,$directImagePlan]=multimediaPlan($imageController);
+$directImageMedia=array_values(array_filter($directImagePlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck(count($directImagePreview['blocks'][0]['attachments'])===1 && $directImagePreview['blocks'][0]['attachments'][0]['id']===39,'direct download-file image anchors are recognized as archival attachments');
+multimediaCheck($directImageMedia[0]['o:attachment'][0]['o:item']['o:id']===4164 && $directImageMedia[0]['o:attachment'][0]['o:media']['o:id']===4168,'direct image resolves through original PNG provenance rather than the JPEG derivative');
+multimediaCheck(str_contains($directImagePlan['media_resolutions'][0]['method'],'MD5') && str_contains($directImagePlan['media_resolutions'][0]['method'],'SHA-256'),'direct filename-backed image resolution reports checksum evidence');
+
+$mixedPdfImageController=$mixedController;
+$mixedPdfImageController->html=str_replace('layout-file','layout-file-text',$mixedController->html);
+[$mixedPdfImagePreview,$mixedPdfImagePlan]=multimediaPlan($mixedPdfImageController);
+multimediaCheck(array_column($mixedPdfImagePreview['blocks'][0]['attachments'],'type')===['pdf','image'],'layout-file-text mixed PDF and image attachments remain in source type order');
+multimediaCheck(array_column($mixedPdfImagePlan['media_resolutions'],'media_id')===[1902,1901],'layout-file-text mixed PDF and image media preserve source attachment order');
+
+$badPdfChecksumController=new MultimediaController($pdfDb,$pdfApi);
+$badPdfChecksumController->records=$pdfController->records;
+$badPdfChecksumController->records[0]['authentication']='00000000000000000000000000000000';
+$badPdfChecksumController->html=$pdfController->html;
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($badPdfChecksumController,new \Omeka\File\Store\Local($pdfRoot));
+try {
+    multimediaPlan($badPdfChecksumController);
+    throw new RuntimeException('FAIL: mismatched PDF MD5 was accepted');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->status==='missing','PDF filename-only resolution blocks on a mismatched legacy MD5');
+}
+
+$badImageChecksumController=new MultimediaController($imageDb,$imageApi);
+$badImageChecksumController->records=$imageController->records;
+$badImageChecksumController->records[0]['authentication']='00000000000000000000000000000000';
+$badImageChecksumController->html=$imageController->html;
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($badImageChecksumController,new \Omeka\File\Store\Local($imageRoot));
+try {
+    multimediaPlan($badImageChecksumController);
+    throw new RuntimeException('FAIL: mismatched PNG MD5 was accepted');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'checksum') || str_contains($e->getMessage(),'Missing image media'),'direct image filename-only resolution blocks on mismatched checksum metadata');
+}
+
+$privatePdfController=new MultimediaController($pdfDb,$pdfApi);
+$privatePdfController->records=[];
+$privatePdfController->html=$pdfController->html;
+(new ReflectionProperty(IndexController::class,'fileStore'))->setValue($privatePdfController,new \Omeka\File\Store\Local($pdfRoot));
+try {
+    multimediaPlan($privatePdfController);
+    throw new RuntimeException('FAIL: inaccessible private PDF was accepted');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->status==='missing','inaccessible source PDF metadata is reported as missing rather than exposed');
+}
+
 echo "Multimedia attachment tests passed\n";
 }
