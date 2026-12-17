@@ -249,7 +249,37 @@ class ObjectFixtureDatabase extends MultimediaDatabase {
     public $candidateMappings=[];
     public $candidateOwners=[];
     public function fetchAllAssociative($sql,$params) {
-        if (str_contains($sql,'m.source = ?')) return $this->filenameCandidates;
+        if (str_contains($sql,'FROM media m') && str_contains($sql,'INNER JOIN omekaimport_record r ON r.item_id = m.item_id')) {
+            $rows=str_contains($sql,'m.source = ?') ? $this->filenameCandidates : $this->localPdfCandidates;
+            $rows=array_values(array_filter($rows,function($row) use ($sql,$params) {
+                if (str_contains($sql,'m.source = ?') && (string)($row['source']??'')!==(string)$params[0]) return false;
+                $itemId=(int)($row['item_id']??0);
+                $mappings=$this->candidateMappings[$itemId]??($this->pdfMappingsById[$itemId]??$this->pdfMappings);
+                $remoteIds=[];
+                foreach ($mappings as $mapping) if (isset($mapping['remote_id'])) $remoteIds[(int)$mapping['remote_id']]=true;
+                if (count($remoteIds)!==1) return false;
+                $remoteId=(int)array_key_first($remoteIds);
+                if (str_contains($sql,'? IS NULL') && $params[5]!==null && (int)$params[5]!==$remoteId) return false;
+                $owners=$this->candidateOwners[$remoteId]??($this->itemMappingsById[$remoteId]??$this->itemMappings??[['item_id'=>700]]);
+                $ownerIds=[];
+                foreach ($owners as $owner) if (isset($owner['item_id'])) $ownerIds[(int)$owner['item_id']]=true;
+                return count($ownerIds)===1 && isset($ownerIds[$itemId]);
+            }));
+            if (str_contains($sql,'ORDER BY CASE WHEN')) {
+                $hints=array_slice($params,16);
+                $matchesHint=static function($row) use ($hints) {
+                    $source=strtolower((string)($row['source']??''));
+                    foreach ($hints as $hint) {
+                        $hint=strtolower((string)$hint);
+                        if ($hint!=='' && ($source===$hint || str_ends_with($source,$hint))) return true;
+                    }
+                    return false;
+                };
+                usort($rows,static fn($left,$right)=>($matchesHint($left)?0:1)<=>($matchesHint($right)?0:1) ?: ((int)$left['media_id']<=>(int)$right['media_id']));
+                return array_slice($rows,0,9);
+            }
+            return $rows;
+        }
         if (str_contains($sql,'r.item_id = ?') && isset($this->candidateMappings[$params[0]])) return $this->candidateMappings[$params[0]];
         if (str_contains($sql,'remote_type = ?') && !str_contains($sql,'r.item_id = ?')) {
             if (isset($this->candidateOwners[$params[3]])) return $this->candidateOwners[$params[3]];
@@ -1216,6 +1246,92 @@ try {
     $duplicateItem->setMedia([$duplicateMedia]); $duplicateVerifiedApi->items[701]=$duplicateItem;
     $duplicateVerified->recordsByItem[43]=[array_merge($duplicateVerified->recordsByItem[42][0],['id'=>902,'item'=>['id'=>43]])];
     multimediaFailure(fn()=>multimediaPlan($duplicateVerified),'ambiguous','multiple checksum-verified candidates are blocked across mapped items');
+
+    $targetUrl='https://storage.example.invalid/archive/files/Whilkut-record.pdf';
+    [$manyUnrelated,$manyUnrelatedDb,$manyUnrelatedApi]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $manyUnrelatedDb->filenameCandidates=[];
+    $manyUnrelatedDb->localPdfCandidates=[];
+    for ($index=0;$index<10;$index++) {
+        $otherItemId=800+$index;
+        $otherMediaId=1800+$index;
+        $otherItem=new MultimediaItem($otherItemId);
+        $otherMedia=new ChecksumFixtureMedia($otherMediaId,'unrelated-'.$index.'.pdf',$otherItem,'application/pdf');
+        $otherMedia->fileName='synthetic.pdf'; $otherMedia->hash=hash('sha256',$checksumBytes); $otherMedia->length=strlen($checksumBytes);
+        $otherItem->setMedia([$otherMedia]); $manyUnrelatedApi->items[$otherItemId]=$otherItem;
+        $manyUnrelatedDb->candidateMappings[$otherItemId]=[['remote_id'=>8000+$index]];
+        $manyUnrelatedDb->candidateOwners[8000+$index]=[['item_id'=>$otherItemId]];
+        $manyUnrelatedDb->localPdfCandidates[]=['media_id'=>$otherMediaId,'item_id'=>$otherItemId,'source'=>'unrelated-'.$index.'.pdf','media_type'=>'application/pdf'];
+    }
+    $targetItem=$manyUnrelatedApi->items[700];
+    $targetMedia=new ChecksumFixtureMedia(1903,'Whilkut-record.pdf',$targetItem,'application/pdf');
+    $targetMedia->fileName='synthetic.pdf'; $targetMedia->hash=hash('sha256',$checksumBytes); $targetMedia->length=strlen($checksumBytes);
+    $targetItem->setMedia([$targetMedia]);
+    $manyUnrelatedDb->localPdfCandidates[]=['media_id'=>1903,'item_id'=>700,'source'=>'Whilkut-record.pdf','media_type'=>'application/pdf'];
+    $manyUnrelatedDb->candidateMappings[700]=[['remote_id'=>42]];
+    $manyUnrelatedDb->candidateOwners[42]=[['item_id'=>700]];
+    $manyUnrelated->recordsByItem[42]=[array_merge(pdfRecord('application/pdf','Whilkut-record.pdf',$targetUrl,42,903),['stored'=>true,'size'=>strlen($checksumBytes),'authentication'=>hash('md5',$checksumBytes)])];
+    $manyUnrelated->html=str_replace(
+        ['Synthetic album.pdf','https://storage.example.invalid/archive/files/album.pdf'],
+        ['Whilkut-record.pdf',$targetUrl],
+        file_get_contents(__DIR__.'/fixtures/pdf-object-gallery.html')
+    );
+    try {
+        [, $manyUnrelatedPlan]=multimediaPlan($manyUnrelated);
+        multimediaCheck($manyUnrelatedPlan['media_resolutions'][0]['media_id']===1903,'unrelated local PDFs preceding a Whilkut-style target do not consume the narrowed candidate limit');
+    } catch (RuntimeException $e) {
+        throw new RuntimeException('FAIL: unrelated PDFs blocked a filename- and provenance-narrowed Whilkut-style candidate: '.$e->getMessage(),0,$e);
+    }
+
+    [$narrowedByFilename,$narrowedByFilenameDb]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $narrowedByFilenameDb->filenameCandidates=[];
+    for ($index=0;$index<10;$index++) {
+        $itemId=1000+$index; $mediaId=2000+$index; $remoteId=10000+$index;
+        $narrowedByFilenameDb->filenameCandidates[]=['media_id'=>$mediaId,'item_id'=>$itemId,'source'=>'unrelated-'.$index.'.pdf','media_type'=>'application/pdf'];
+        $narrowedByFilenameDb->candidateMappings[$itemId]=[['remote_id'=>$remoteId]];
+        $narrowedByFilenameDb->candidateOwners[$remoteId]=[['item_id'=>$itemId]];
+    }
+    $narrowedByFilenameDb->filenameCandidates[]=['media_id'=>1903,'item_id'=>700,'source'=>'Synthetic album.pdf','media_type'=>'application/pdf'];
+    $checksumByFilename=new ReflectionMethod(IndexController::class,'resolvePdfByChecksum');
+    $checksumByFilenameResult=$checksumByFilename->invoke($narrowedByFilename,'example.omeka.net','https://storage.example.invalid/archive/files/album.pdf','https://example.omeka.net','Synthetic album.pdf');
+    multimediaCheck($checksumByFilenameResult['media']->id()===1903,'the second checksum fallback narrows unrelated local PDFs by exact filename and source-specific provenance before applying its limit');
+
+    [$preventionFallback,$preventionDb,$preventionApi]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $preventionFilename='Prevention-document.pdf';
+    $preventionUrl='https://storage.example.invalid/archive/files/prevention-record.pdf';
+    $preventionItem=$preventionApi->items[700];
+    $preventionMedia=new ChecksumFixtureMedia(1910,$preventionFilename,$preventionItem,'application/pdf');
+    $preventionMedia->fileName='synthetic.pdf'; $preventionMedia->hash=hash('sha256',$checksumBytes); $preventionMedia->length=strlen($checksumBytes);
+    $preventionItem->setMedia([$preventionMedia]);
+    $preventionDb->filenameCandidates=[];
+    for ($index=0;$index<10;$index++) {
+        $preventionDb->filenameCandidates[]=['media_id'=>2100+$index,'item_id'=>1100+$index,'source'=>'unrelated-prevention-'.$index.'.pdf','media_type'=>'application/pdf'];
+    }
+    $preventionDb->filenameCandidates[]=['media_id'=>1910,'item_id'=>700,'source'=>$preventionFilename,'media_type'=>'application/pdf'];
+    $preventionFallback->recordsByItem[42]=[array_merge(pdfRecord('application/pdf',$preventionFilename,$preventionUrl,42,910),['stored'=>true,'size'=>strlen($checksumBytes),'authentication'=>hash('md5',$checksumBytes)])];
+    $preventionResult=$checksumByFilename->invoke($preventionFallback,'example.omeka.net',$preventionUrl,'https://example.omeka.net',$preventionFilename);
+    multimediaCheck($preventionResult['media']->id()===1910,'a sanitized Prevention-style PDF resolves by exact embedded identity after unrelated same-source PDFs are excluded');
+
+    [$duplicateOriginalName,$duplicateOriginalDb,$duplicateOriginalApi]=checksumFixtureController($checksumRoot,$checksumBytes);
+    $duplicateOriginalName->recordsByItem[42][0]['file_urls']['original']=$targetUrl;
+    $duplicateOriginalName->recordsByItem[42][0]['original_filename']='Synthetic album.pdf';
+    $duplicateOriginalName->html=str_replace(
+        'https://storage.example.invalid/archive/files/album.pdf',
+        $targetUrl,
+        file_get_contents(__DIR__.'/fixtures/pdf-object-gallery.html')
+    );
+    $duplicateOriginalDb->filenameCandidates[]=['media_id'=>1904,'item_id'=>701,'source'=>'Synthetic album.pdf','media_type'=>'application/pdf'];
+    $duplicateOriginalDb->candidateMappings[701]=[['remote_id'=>43]];
+    $duplicateOriginalDb->candidateOwners[43]=[['item_id'=>701]];
+    $unrelatedSameNameItem=new MultimediaItem(701);
+    $unrelatedSameNameMedia=new ChecksumFixtureMedia(1904,'Synthetic album.pdf',$unrelatedSameNameItem,'application/pdf');
+    $unrelatedSameNameMedia->fileName='synthetic.pdf'; $unrelatedSameNameMedia->hash=hash('sha256',$checksumBytes); $unrelatedSameNameMedia->length=strlen($checksumBytes);
+    $unrelatedSameNameItem->setMedia([$unrelatedSameNameMedia]);
+    $duplicateOriginalApi->items[701]=$unrelatedSameNameItem;
+    $duplicateOriginalName->recordsByItem[43]=[array_merge(pdfRecord('application/pdf','Synthetic album.pdf','https://storage.example.invalid/archive/files/other.pdf',43,904),['stored'=>true,'size'=>strlen($checksumBytes),'authentication'=>hash('md5',$checksumBytes)])];
+    [$duplicateNamePreview,$duplicateNamePlan]=multimediaPlan($duplicateOriginalName);
+    $duplicateNameMedia=array_values(array_filter($duplicateNamePlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+    multimediaCheck($duplicateNameMedia[0]['o:attachment'][0]['o:media']['o:id']===1903,'same-name PDFs with unrelated remote identities do not make a verified target ambiguous');
+
     [$duplicateRemote]=checksumFixtureController($checksumRoot,$checksumBytes);
     $duplicateRemote->recordsByItem[42][]=array_merge($duplicateRemote->recordsByItem[42][0],['id'=>902,'file_urls'=>['original'=>'https://storage.example.invalid/archive/files/other.pdf']]);
     try { multimediaPlan($duplicateRemote); throw new RuntimeException('Expected duplicate Classic filenames to block'); }
@@ -1223,15 +1339,15 @@ try {
     [$wrongMapping,$wrongMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
     $wrongMappingDb->candidateOwners[42]=[['item_id'=>701]];
     try { multimediaPlan($wrongMapping); throw new RuntimeException('Expected incorrect parent mapping to block'); }
-    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'reverse item mapping'),'incorrect parent mapping is blocked'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'Missing PDF media'),'incorrect parent mapping is blocked'); }
     [$missingMapping,$missingMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
     $missingMappingDb->candidateMappings[700]=[];
     try { multimediaPlan($missingMapping); throw new RuntimeException('Expected missing parent mapping to block'); }
-    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'source-specific item mappings'),'missing parent mapping is blocked'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'Missing PDF media'),'missing parent mapping is blocked'); }
     [$ambiguousMapping,$ambiguousMappingDb]=checksumFixtureController($checksumRoot,$checksumBytes);
     $ambiguousMappingDb->candidateMappings[700]=[['remote_id'=>42],['remote_id'=>43]];
     try { multimediaPlan($ambiguousMapping); throw new RuntimeException('Expected ambiguous parent mapping to block'); }
-    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'source-specific item mappings'),'ambiguous parent mapping is blocked'); }
+    catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'Missing PDF media'),'ambiguous parent mapping is blocked'); }
     [$wrongRemoteOwner]=checksumFixtureController($checksumRoot,$checksumBytes);
     $wrongRemoteOwner->recordsByItem[42][0]['item']['id']=43;
     try { multimediaPlan($wrongRemoteOwner); throw new RuntimeException('Expected incorrect remote parent to block'); }
@@ -1268,7 +1384,13 @@ try {
     try { multimediaPlan($unsupportedStore); throw new RuntimeException('Expected unsupported store to block'); }
     catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'requires the local Omeka file store'),'unsupported storage adapters are blocked'); }
     [$tooMany,$tooManyDb]=checksumFixtureController($checksumRoot,$checksumBytes);
-    $tooManyDb->filenameCandidates=array_fill(0,9,$tooManyDb->filenameCandidates[0]);
+    $tooManyDb->filenameCandidates=[];
+    for ($index=0;$index<9;$index++) {
+        $itemId=900+$index; $mediaId=1900+$index; $remoteId=9000+$index;
+        $tooManyDb->filenameCandidates[]=['media_id'=>$mediaId,'item_id'=>$itemId,'source'=>'Synthetic album.pdf','media_type'=>'application/pdf'];
+        $tooManyDb->candidateMappings[$itemId]=[['remote_id'=>$remoteId]];
+        $tooManyDb->candidateOwners[$remoteId]=[['item_id'=>$itemId]];
+    }
     try { multimediaPlan($tooMany); throw new RuntimeException('Expected candidate limit to block'); }
     catch (RuntimeException $e) { multimediaCheck(str_contains($e->getMessage(),'candidate limit'),'candidate count limit is enforced'); }
     [$tooLarge]=checksumFixtureController($checksumRoot,$checksumBytes);

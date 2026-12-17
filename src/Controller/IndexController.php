@@ -1706,21 +1706,40 @@ class IndexController extends AbstractActionController
         }
         return ['media'=>$localMatches[0],'method'=>'Exact embedded PDF URL match via Classic file metadata'];
     }
-    private function resolvePdfByFilenameAndChecksum($host,$source,$expectedRemoteItemId=null)
+    private function resolvePdfByFilenameAndChecksum($host,$source,$identity,$expectedRemoteItemId=null,$filenameHint=null)
     {
         $this->checkPdfFallbackBudget();
         if (!$this->fileStore instanceof \Omeka\File\Store\Local) {
             throw new MediaResolutionException('Missing PDF media: filename-backed PDF metadata cannot be checksum verified without the local Omeka file store.','missing',0,[],'pdf');
         }
+        $sourceInfo=self::describePdfSourceUrl($identity);
+        if (!$sourceInfo['valid']) throw new MediaResolutionException('Missing PDF media: filename fallback requires a validated embedded PDF URL.','missing',0,[],'pdf');
+        $filenames=[];
+        $urlPath=parse_url($sourceInfo['identity'],PHP_URL_PATH);
+        $urlFilename=is_string($urlPath)?rawurldecode(basename($urlPath)):'';
+        if (self::validPdfFilename($urlFilename)) $filenames[$urlFilename]=true;
+        if (self::validPdfFilename($filenameHint)) $filenames[$filenameHint]=true;
+        if (!$filenames) throw new MediaResolutionException('Missing PDF media: no safe filename metadata is available for fallback.','missing',0,[],'pdf');
+        $filenameLookup=[];
+        foreach (array_keys($filenames) as $filename) $filenameLookup[strtolower($filename)]=true;
+        $filenameConditions=[];
+        $filenameParams=[];
+        foreach (array_keys($filenames) as $filename) {
+            $filenameConditions[]='(LOWER(m.source) = LOWER(?) OR LOWER(SUBSTR(m.source, -LENGTH(?))) = LOWER(?))';
+            array_push($filenameParams,$filename,'/'.$filename,'/'.$filename);
+        }
         $rows=$this->db->fetchAllAssociative(
-            'SELECT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id WHERE LOWER(m.media_type) IN (?, ?) AND m.source IS NOT NULL ORDER BY m.id LIMIT 9',
-            ['application/pdf','application/x-pdf']
+            'SELECT DISTINCT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id INNER JOIN omekaimport_record r ON r.item_id = m.item_id WHERE LOWER(m.media_type) IN (?, ?) AND m.source IS NOT NULL AND r.endpoint IN (?, ?) AND r.remote_type = ? AND (? IS NULL OR r.remote_id = ?) AND (SELECT COUNT(DISTINCT mapped.remote_id) FROM omekaimport_record mapped INNER JOIN item mapped_item ON mapped_item.id = mapped.item_id WHERE mapped.item_id = m.item_id AND mapped.endpoint IN (?, ?) AND mapped.remote_type = ?) = 1 AND (SELECT COUNT(DISTINCT reverse_map.item_id) FROM omekaimport_record reverse_map INNER JOIN item reverse_item ON reverse_item.id = reverse_map.item_id WHERE reverse_map.endpoint IN (?, ?) AND reverse_map.remote_type = ? AND reverse_map.remote_id = r.remote_id) = 1 AND EXISTS (SELECT 1 FROM omekaimport_record owner_match INNER JOIN item owner_match_item ON owner_match_item.id = owner_match.item_id WHERE owner_match.endpoint IN (?, ?) AND owner_match.remote_type = ? AND owner_match.remote_id = r.remote_id AND owner_match.item_id = m.item_id) ORDER BY CASE WHEN ('.implode(' OR ',$filenameConditions).') THEN 0 ELSE 1 END, m.id LIMIT 9',
+            [
+                'application/pdf','application/x-pdf',$source.'/api',$source.'/api/','item',$expectedRemoteItemId,$expectedRemoteItemId,
+                $source.'/api',$source.'/api/','item',$source.'/api',$source.'/api/','item',
+                $source.'/api',$source.'/api/','item',
+                ...$filenameParams,
+            ]
         );
         $this->checkPdfFallbackBudget();
-        if (!is_array($rows) || count($rows)>8) {
-            throw new \RuntimeException(count($rows)>8?'PDF checksum fallback exceeded its local candidate limit.':'PDF checksum fallback returned invalid candidate metadata.');
-        }
-        $candidates=[];
+        if (!is_array($rows)) throw new \RuntimeException('PDF filename/checksum candidate metadata is invalid.');
+        $candidates=[]; $filenameCandidates=[];
         foreach ($rows as $row) {
             if (!isset($row['media_id'],$row['item_id'],$row['source'],$row['media_type'])
                 || !ctype_digit((string)$row['media_id']) || !ctype_digit((string)$row['item_id'])
@@ -1742,8 +1761,18 @@ class IndexController extends AbstractActionController
             if ($filename===null) continue;
             $mediaId=(int)$row['media_id'];
             $itemId=(int)$row['item_id'];
-            if (isset($candidates[$mediaId]) || isset($candidates['item_'.$itemId])) continue;
-            $candidates[$mediaId]=['media_id'=>$mediaId,'item_id'=>$itemId,'filename'=>$filename];
+            if (isset($candidates[$mediaId])) {
+                throw new \RuntimeException('Ambiguous PDF media: duplicate local filename-backed candidates exist on the same item.');
+            }
+            $candidate=['media_id'=>$mediaId,'item_id'=>$itemId,'filename'=>$filename];
+            $candidates[$mediaId]=$candidate;
+            if (isset($filenameLookup[strtolower($filename)])) $filenameCandidates[$mediaId]=$candidate;
+        }
+        if ($filenameCandidates) {
+            $candidates=$filenameCandidates;
+        }
+        if (count($candidates)>8) {
+            throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
         }
         if (!$candidates) {
             throw new MediaResolutionException('Missing PDF media: no local filename-backed PDF candidates are available.','missing',0,[],'pdf');
@@ -1862,7 +1891,7 @@ class IndexController extends AbstractActionController
         if (!$candidates) {
             if ($viewerInfo===null) {
                 try {
-                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$expectedRemoteItemId);
+                    return $this->resolvePdfByFilenameAndChecksum($host,$source,$sourceInfo['identity'],$expectedRemoteItemId,$fallbackFilename);
                 } catch (MediaResolutionException $e) {
                     if ($e->status==='missing' && $e->mediaType==='pdf') {
                         // Continue to the existing filename/object fallback below when it is applicable.
@@ -1985,12 +2014,20 @@ class IndexController extends AbstractActionController
     {
         $this->checkPdfFallbackBudget();
         if (!$this->fileStore instanceof \Omeka\File\Store\Local) throw new \RuntimeException('PDF checksum fallback requires the local Omeka file store.');
+        $sourceInfo=self::describePdfSourceUrl($identity);
+        if (!$sourceInfo['valid'] || !self::validPdfFilename($filename)) {
+            throw new MediaResolutionException('Missing PDF media: checksum fallback requires a validated embedded URL and filename.','missing',0,[],'pdf');
+        }
         $rows=$this->db->fetchAllAssociative(
-            'SELECT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id WHERE m.source = ? AND LOWER(m.media_type) IN (?, ?) ORDER BY m.id LIMIT 9',
-            [$filename,'application/pdf','application/x-pdf']
+            'SELECT DISTINCT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id INNER JOIN omekaimport_record r ON r.item_id = m.item_id WHERE m.source = ? AND LOWER(m.media_type) IN (?, ?) AND r.endpoint IN (?, ?) AND r.remote_type = ? AND (SELECT COUNT(DISTINCT mapped.remote_id) FROM omekaimport_record mapped INNER JOIN item mapped_item ON mapped_item.id = mapped.item_id WHERE mapped.item_id = m.item_id AND mapped.endpoint IN (?, ?) AND mapped.remote_type = ?) = 1 AND (SELECT COUNT(DISTINCT reverse_map.item_id) FROM omekaimport_record reverse_map INNER JOIN item reverse_item ON reverse_item.id = reverse_map.item_id WHERE reverse_map.endpoint IN (?, ?) AND reverse_map.remote_type = ? AND reverse_map.remote_id = r.remote_id) = 1 AND EXISTS (SELECT 1 FROM omekaimport_record owner_match INNER JOIN item owner_match_item ON owner_match_item.id = owner_match.item_id WHERE owner_match.endpoint IN (?, ?) AND owner_match.remote_type = ? AND owner_match.remote_id = r.remote_id AND owner_match.item_id = m.item_id) ORDER BY m.id LIMIT 9',
+            [
+                $filename,'application/pdf','application/x-pdf',$source.'/api',$source.'/api/','item',
+                $source.'/api',$source.'/api/','item',$source.'/api',$source.'/api/','item',
+                $source.'/api',$source.'/api/','item',
+            ]
         );
         $this->checkPdfFallbackBudget();
-        if (count($rows)>8) throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
+        if (!is_array($rows) || count($rows)>8) throw new \RuntimeException(is_array($rows)?'PDF checksum fallback exceeded its local candidate limit.':'PDF checksum fallback returned invalid candidate metadata.');
         $candidates=[]; $items=[];
         foreach ($rows as $row) {
             if (!isset($row['media_id'],$row['item_id'],$row['source'],$row['media_type']) || !ctype_digit((string)$row['media_id']) || !ctype_digit((string)$row['item_id'])
