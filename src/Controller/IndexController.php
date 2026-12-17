@@ -1193,7 +1193,7 @@ class IndexController extends AbstractActionController
                     $remoteItemId=(int)$a['id'];
                     $resolution=($a['type']??'image')==='pdf'
                         ? $this->resolvePdfMedia($host,$remoteItemId,$a['src']??'',$item)
-                        : ($strictImages ? $this->resolveMapMedia($host,$remoteItemId,$a['src']??'',$item) : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item));
+                        : ($strictImages ? $this->resolveMapMedia($host,$remoteItemId,$a['src']??'',$item,'image') : $this->resolveMedia($host,$remoteItemId,$a['src']??'',$item));
                 }
                 $media=$resolution['media'];
                 $resolvedType=$resolution['type']??($a['type']??'image');
@@ -1450,7 +1450,7 @@ class IndexController extends AbstractActionController
             }
             if (!$localSourceUrlMatched && count($filenameCandidates)===1 && !$remoteIsPdf) {
                 try {
-                    $verified=$this->resolveMapImageByChecksum($host,$remoteItemId,$item,$media,$files,$file,$imageIdentity);
+                    $verified=$this->resolveMapImageByChecksum($host,$remoteItemId,$item,$media,$files,$file,$imageIdentity,'image');
                 } catch (SourceRateLimitException|MapRequestLimitException $e) {
                     throw $e;
                 } catch (MediaResolutionException $e) {
@@ -1506,9 +1506,10 @@ class IndexController extends AbstractActionController
         if ($paragraphTexts($caption)!==$paragraphTexts($purified)) throw new \RuntimeException('The configured HTML purifier cannot preserve a map caption.');
         return $purified;
     }
-    private function resolveMapMedia($host,$remoteItemId,$imageUrl,$item)
+    private function resolveMapMedia($host,$remoteItemId,$imageUrl,$item,$context='map')
     {
         $localItemId=(int)$item->id();
+        $mediaLabel=$context==='map'?'map media':'image media';
         $cacheKey=json_encode([$host,$remoteItemId,self::mediaUrlIdentity($imageUrl,$host),$localItemId],JSON_THROW_ON_ERROR);
         if (isset($this->imageChecksumCache[$cacheKey])) return $this->imageChecksumCache[$cacheKey];
         $media=$item->media();
@@ -1525,7 +1526,7 @@ class IndexController extends AbstractActionController
             $files=$this->remoteFiles($host,$remoteItemId);
         } catch (SourceRateLimitException|MapRequestLimitException $e) { throw $e;
         } catch (\RuntimeException|\JsonException $e) {
-            throw new MediaResolutionException('Missing map media: verified Classic file metadata is unavailable.','missing',$localItemId);
+            throw new MediaResolutionException('Missing '.$mediaLabel.': verified Classic file metadata is unavailable.','missing',$localItemId);
         }
         $identity=self::mediaUrlIdentity($imageUrl,$host);
         $matches=[];
@@ -1536,11 +1537,11 @@ class IndexController extends AbstractActionController
         }
         if (count($matches)!==1) {
             $status=count($matches)>1?'ambiguous':'missing';
-            throw new MediaResolutionException(ucfirst($status).' map media: the thumbnail must match exactly one Classic file.',$status,$localItemId);
+            throw new MediaResolutionException(ucfirst($status).' '.$mediaLabel.': the thumbnail must match exactly one Classic file.',$status,$localItemId);
         }
         $file=$matches[0];
         if (!isset($file['mime_type']) || !is_string($file['mime_type']) || !str_starts_with(strtolower($file['mime_type']),'image/')) {
-            throw new MediaResolutionException('Missing map media: the Classic file is not a verified image.','missing',$localItemId);
+            throw new MediaResolutionException('Missing '.$mediaLabel.': the Classic file is not a verified image.','missing',$localItemId);
         }
         $urls=self::fileUrlValues($file['file_urls']['original']??null);
         if (isset($file['original_filename']) && is_string($file['original_filename'])
@@ -1566,18 +1567,18 @@ class IndexController extends AbstractActionController
             foreach ($media as $localMedia) {
                 if (method_exists($localMedia,'source') && $localMedia->source()===$file['original_filename']
                     && !in_array($localMedia,$candidates,true)) {
-                    throw new MediaResolutionException('Ambiguous map media: both URL and filename-backed local images match the Classic file.','ambiguous',$localItemId);
+                    throw new MediaResolutionException('Ambiguous '.$mediaLabel.': both URL and filename-backed local images match the Classic file.','ambiguous',$localItemId);
                 }
             }
         }
         if (!$candidates) {
-            $result=$this->resolveMapImageByChecksum($host,$remoteItemId,$item,$media,$files,$file,$identity);
+            $result=$this->resolveMapImageByChecksum($host,$remoteItemId,$item,$media,$files,$file,$identity,$context);
             $this->imageChecksumCache[$cacheKey]=$result;
             return $result;
         }
         if (count($candidates)!==1) {
             $status=count($candidates)>1?'ambiguous':'missing';
-            throw new MediaResolutionException(ucfirst($status).' map media: no unique local image has an exact verified Classic source URL.',$status,$localItemId,array_map(fn($m)=>(int)$m->id(),$candidates));
+            throw new MediaResolutionException(ucfirst($status).' '.$mediaLabel.': no unique local image has an exact verified Classic source URL.',$status,$localItemId,array_map(fn($m)=>(int)$m->id(),$candidates));
         }
         $matchingOriginals=0;
         foreach ($files as $record) {
@@ -1588,21 +1589,22 @@ class IndexController extends AbstractActionController
                 if (self::mediaUrlIdentity($url,$host)===$candidateSources[0]) { ++$matchingOriginals; break; }
             }
         }
-        if ($matchingOriginals!==1) throw new MediaResolutionException('Ambiguous map media: the local source URL identifies multiple Classic files.','ambiguous',$localItemId,[(int)$candidates[0]->id()]);
+        if ($matchingOriginals!==1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': the local source URL identifies multiple Classic files.','ambiguous',$localItemId,[(int)$candidates[0]->id()]);
         if (!method_exists($candidates[0],'hasThumbnails') || !$candidates[0]->hasThumbnails()) {
-            throw new MediaResolutionException('Missing map media: the verified local image has no thumbnail.','missing',$localItemId,[(int)$candidates[0]->id()]);
+            throw new MediaResolutionException('Missing '.$mediaLabel.': the verified local image has no thumbnail.','missing',$localItemId,[(int)$candidates[0]->id()]);
         }
         return ['media'=>$candidates[0],'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic thumbnail and local original URL'];
     }
-    private function resolveMapImageByChecksum($host,$remoteItemId,$item,array $media,array $files,array $file,$identity)
+    private function resolveMapImageByChecksum($host,$remoteItemId,$item,array $media,array $files,array $file,$identity,$context='map')
     {
         $itemId=(int)$item->id();
         $filename=$file['original_filename']??null;
         $mime=strtolower((string)($file['mime_type']??''));
-        $extensions=['image/jpeg'=>'jpe?g','image/png'=>'png','image/gif'=>'gif','image/webp'=>'webp'];
+        $mediaLabel=$context==='map'?'map media':'image media';
+        $extensions=['image/jpeg'=>'(?:jpe?g|jpe)','image/png'=>'png','image/gif'=>'gif','image/webp'=>'webp'];
         if (!isset($extensions[$mime]) || !is_string($filename) || strlen($filename)>255 || trim($filename)!==$filename
             || !preg_match('~^[^/\\\\\x00-\x1f\x7f?:#]+\.'.$extensions[$mime].'$~iD',$filename)) {
-            throw new MediaResolutionException('Missing map media: no supported Classic image filename is available.','missing',$itemId);
+            throw new MediaResolutionException('Missing '.$mediaLabel.': no supported Classic image filename is available.','missing',$itemId);
         }
         $originals=[];
         foreach (self::fileUrlValues($file['file_urls']['original']??null) as $url) {
@@ -1618,13 +1620,13 @@ class IndexController extends AbstractActionController
                 if (self::mediaUrlIdentity($url,$host)===$original) { ++$originalCount; break; }
             }
         }
-        if ($originalCount!==1 || $filenameCount!==1) throw new MediaResolutionException('Ambiguous map media: Classic original URL or filename is not unique.','ambiguous',$itemId);
+        if ($originalCount!==1 || $filenameCount!==1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': Classic original URL or filename is not unique.','ambiguous',$itemId);
         $candidates=[];
         foreach ($media as $localMedia) {
             if (method_exists($localMedia,'source') && $localMedia->source()===$filename) $candidates[]=$localMedia;
         }
-        if (count($candidates)>1) throw new MediaResolutionException('Ambiguous map media: multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$candidates));
-        if (!$candidates) throw new MediaResolutionException('Missing map media: no local image has the Classic filename.','missing',$itemId);
+        if (count($candidates)>1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$candidates));
+        if (!$candidates) throw new MediaResolutionException('Missing '.$mediaLabel.': no local image has the Classic filename.','missing',$itemId);
         $source='https://'.$host;
         $mappings=$this->db->fetchAllAssociative(
             'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
