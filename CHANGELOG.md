@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Narrow both filename-backed PDF checksum fallbacks to source-endpoint-mapped PDF media with unique reverse item ownership before candidate verification. Prioritize validated URL/object filename matches before enforcing the existing eight-candidate cap; preserve exact embedded URL identity, checksum checks, and cumulative request/read/time limits.
 - Integrate PDF-object and native Mapping compatibility and verify filename-backed map and gallery images using their item-owned Classic file metadata, legacy MD5, and local SHA-256. Reuse bounded checksum reads and per-plan verification without discovering candidate parents. Synthetic tests only; Windows Omeka Test Center verification remains outstanding.
 - Support the explicit Classic `layout-file` structure using existing image/PDF attachment extraction and native Omeka S media blocks; preserve mixed-media source order and caption associations. Classify JPEG derivatives backed by verified PDF Classic MIME/original metadata as native PDF media, while missing local PDFs remain blocked.
 - Distinguish external narrative images from linked Classic item attachments. Replace external images in place with accessible, explicit no-download disclosures, preserve surrounding text/captions/order, and block same-source archival-looking images without verified item associations. No external fetch domains or download behavior were added.
