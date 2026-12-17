@@ -922,6 +922,48 @@ function checksumMapGallery($root,$bytes,$count=1) {
     }
     return [$controller,$db,$api];
 }
+function checksumMixedImageAttachments($root,$bytes,$includeMap=true) {
+    $db=new MultimediaDatabase();
+    $db->pdfMappingsById=[];
+    $db->itemMappingsById=[];
+    $api=new MapFixtureApi();
+    $controller=new MultimediaController($db,$api,null,null,new MapFixtureManager());
+    $controller->recordsByItem=[];
+    $rows=[
+        [115,5115,6115,'Pomona College QRC.jpe','image/jpeg','pomona.jpg','pomona.jpe'],
+        [117,5117,6117,'Queer Resource Center of the Claremont Colleges.png','image/png','claremont.png','claremont.png'],
+        [116,5116,6116,'PSU QRC.JPEG','image/jpeg','psu.JPG','psu.JPEG'],
+    ];
+    $attachments=[];
+    foreach ($rows as [$remoteId,$localId,$mediaId,$filename,$mime,$derivative,$original]) {
+        $item=new MultimediaItem($localId);
+        $media=new ChecksumFixtureMedia($mediaId,$filename,$item,$mime);
+        $media->fileName='synthetic.jpg';
+        $media->hash=hash('sha256',$bytes);
+        $media->length=strlen($bytes);
+        $item->setMedia([$media]);
+        $api->items[$localId]=$item;
+        $db->pdfMappingsById[$localId]=[['remote_id'=>$remoteId]];
+        $db->itemMappingsById[$remoteId]=[['item_id'=>$localId]];
+        $thumbnail='https://example.omeka.net/files/thumbnails/'.$derivative;
+        $originalUrl='https://example.omeka.net/files/original/'.$original;
+        $controller->recordsByItem[$remoteId]=[[
+            'id'=>9000+$remoteId,
+            'item'=>['id'=>$remoteId],
+            'mime_type'=>$mime,
+            'original_filename'=>$filename,
+            'stored'=>true,
+            'size'=>strlen($bytes),
+            'authentication'=>md5($bytes),
+            'file_urls'=>['thumbnail'=>$thumbnail,'original'=>$originalUrl],
+        ]];
+        $attachments[]='<div class="exhibit-item"><a href="/items/show/'.$remoteId.'"><img src="'.$thumbnail.'?signature=synthetic" alt="Synthetic image"></a><div class="exhibit-item-caption">Caption '.$remoteId.'</div></div>';
+    }
+    $mapBlock=$includeMap?'<div class="exhibit-block layout-geolocation-map"><script>var map_locations = [];</script><div class="geolocation-map"></div></div>':'';
+    $controller->html='<h1>Synthetic exhibit</h1><div id="exhibit-blocks">'.$mapBlock.'<div class="exhibit-block layout-file-text"><div class="exhibit-items left">'.implode('',$attachments).'</div><p>Mixed archival images.</p></div></div>';
+    (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($controller,new \Omeka\File\Store\Local($root));
+    return [$controller,$db,$api];
+}
 foreach ([[32,29],[7,4]] as [$count,$captionCount]) {
     $lineFingerprint=null;
     foreach (["\n","\r\n"] as $lineEnding) {
@@ -1428,6 +1470,50 @@ try {
     $imagePath=$checksumRoot.'/original/synthetic.jpg';
     if (file_put_contents($imagePath,$imageBytes)!==strlen($imageBytes)) throw new RuntimeException('Cannot create image checksum fixture.');
     try {
+        [$jpeController]=checksumMixedImageAttachments($checksumRoot,$imageBytes);
+        $jpePlan=syntheticMapPlan($jpeController);
+        $jpeMediaBlock=array_values(array_filter($jpePlan['blocks'],fn($block)=>$block['o:layout']==='media'))[0];
+        multimediaCheck(array_column($jpePlan['media_resolutions'],'remote_item_id')===[115,117,116]
+            && array_column($jpePlan['media_resolutions'],'remote_file_id')===[9115,9117,9116]
+            && array_column($jpePlan['media_resolutions'],'media_id')===[6115,6117,6116],
+            'checksum resolution accepts a .jpe original with its .jpg derivative and preserves mixed JPEG/PNG attachment order');
+        multimediaCheck(array_column(array_column($jpeMediaBlock['o:attachment'],'o:item'),'o:id')===[5115,5117,5116]
+            && str_contains($jpePlan['media_resolutions'][0]['method'],'legacy MD5'),
+            'uppercase .JPEG originals and .JPG derivatives resolve with checksum evidence without selecting derivatives as originals');
+        [$ordinaryJpeController]=checksumMixedImageAttachments($checksumRoot,$imageBytes,false);
+        $ordinaryJpePlan=syntheticMapPlan($ordinaryJpeController);
+        multimediaCheck(array_column($ordinaryJpePlan['media_resolutions'],'remote_item_id')===[115,117,116]
+            && $ordinaryJpePlan['media_resolutions'][0]['remote_file_id']===9115,
+            'ordinary file-text attachments also resolve checksum-backed .jpe originals without map-specific routing');
+        [$badJpeMime]=checksumMixedImageAttachments($checksumRoot,$imageBytes);
+        $badJpeMime->recordsByItem[115][0]['mime_type']='image/png';
+        try {
+            syntheticMapPlan($badJpeMime);
+            throw new RuntimeException('Expected JPEG MIME/filename mismatch to fail');
+        } catch (MediaResolutionException $e) {
+            multimediaCheck($e->status==='missing' && str_contains($e->getMessage(),'image media')
+                && !str_contains($e->getMessage(),'map media'),
+                'ordinary exhibit image MIME mismatches fail with image-specific diagnostics');
+        }
+        [$badJpeChecksum]=checksumMixedImageAttachments($checksumRoot,$imageBytes);
+        $badJpeChecksum->recordsByItem[115][0]['authentication']=str_repeat('0',32);
+        try {
+            syntheticMapPlan($badJpeChecksum);
+            throw new RuntimeException('Expected incorrect JPEG checksum to fail');
+        } catch (RuntimeException $e) {
+            multimediaCheck(str_contains($e->getMessage(),'checksum verification failed'),
+                'incorrect Classic checksum blocks .jpe image resolution');
+        }
+        [$ambiguousJpeOwnership,$ambiguousJpeDatabase]=checksumMixedImageAttachments($checksumRoot,$imageBytes);
+        $ambiguousJpePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($ambiguousJpeOwnership,'example.omeka.net','/exhibits/show/synthetic/page','https://example.omeka.net');
+        $ambiguousJpeDatabase->itemMappingsById[115][]=['item_id'=>9999];
+        try {
+            (new ReflectionMethod(IndexController::class,'plan'))->invoke($ambiguousJpeOwnership,$ambiguousJpePreview);
+            throw new RuntimeException('Expected ambiguous JPEG ownership to fail');
+        } catch (RuntimeException $e) {
+            multimediaCheck(str_contains($e->getMessage(),'reverse item mapping'),
+                'ambiguous reverse ownership blocks .jpe image resolution');
+        }
         [$imageMap,$imageDb]=checksumMapGallery($checksumRoot,$imageBytes,32);
         $imagePlan=syntheticMapPlan($imageMap);
         multimediaCheck(count($imagePlan['map_resolutions'])===32 && count($imagePlan['media_resolutions'])===32
