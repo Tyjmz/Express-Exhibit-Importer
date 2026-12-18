@@ -7,6 +7,14 @@ namespace Laminas\EventManager {
     }
 }
 namespace Laminas\ServiceManager { interface ServiceLocatorInterface {} }
+namespace Laminas\Form {
+    class Fieldset {}
+    class Form {
+        public $fields=[];
+        public function get($name) { return $this->fields[$name]; }
+        public function setData($data) {}
+    }
+}
 namespace Laminas\View\Renderer {
     class PhpRenderer {
         public function plugin($name) { return null; }
@@ -14,11 +22,18 @@ namespace Laminas\View\Renderer {
         public function partial($template,$vars) {
             extract($vars);
             ob_start();
-            include getenv('OMEKA_SOURCE_DIR').'/application/view/'.$template.'.phtml';
+            $root=$template==='common/block-layout/mapping-block' ? getenv('MAPPING_SOURCE_DIR').'/view' : getenv('OMEKA_SOURCE_DIR').'/application/view';
+            include $root.'/'.$template.'.phtml';
             return ob_get_clean();
         }
+        public function siteSetting($name) { return null; }
+        public function url($route,$params=[],$reuse=false) { return '/mapping'; }
     }
 }
+namespace Omeka\Module { class Manager {
+    const STATE_ACTIVE='active';
+    public function getModule($name) { return false; }
+} }
 namespace Omeka\Stdlib { class ErrorStore {} }
 namespace Omeka\Site\BlockLayout {
     abstract class AbstractBlockLayout {}
@@ -42,6 +57,8 @@ namespace Omeka\Api\Representation {
         private $block;
         public function __construct($block) { $this->block=$block; }
         public function dataValue($name,$default=null) { return $this->block->getData()[$name]??$default; }
+        public function data() { return $this->block->getData(); }
+        public function attachments() { return []; }
     }
 }
 namespace Omeka\Entity {
@@ -68,11 +85,12 @@ class TestEventManager {
     public function prepareArgs($args) { return $args; }
     public function trigger($event,$target,$args) {}
 }
-class TestCollection {
+class TestCollection implements \IteratorAggregate {
     public $values=[];
     public function toArray() { return $this->values; }
     public function add($value) { $this->values[]=$value; }
     public function remove($key) { unset($this->values[$key]); }
+    public function getIterator(): \Traversable { return new \ArrayIterator($this->values); }
 }
 class TestServices implements \Laminas\ServiceManager\ServiceLocatorInterface {
     public $purifier;
@@ -147,5 +165,54 @@ $enabledPurifier->getConfig()->set('Attr.EnableID',true);
 $enabledPlan=captionPlan($controller,$preview);
 $enabledCaption=$enabledPlan['blocks'][1]['o:attachment'][0]['o:caption'];
 captionCheck(str_contains($enabledCaption,'href="#eei-') && !str_contains($enabledCaption,'reference on original page'),'internal references remain local when the existing purifier permits IDs');
+$markers=[
+    ['title'=>'First & <site>','latitude'=>40.0,'longitude'=>-124.0,'caption'=>'<p>First &amp; second</p><p>Another paragraph</p>'],
+    ['title'=>'Second','latitude'=>40.0,'longitude'=>-124.0,'caption'=>''],
+    ['title'=>'Third','latitude'=>41.0,'longitude'=>-123.0,'caption'=>'<p>Third caption</p>'],
+];
+$locationHtml=(new \ReflectionMethod(\ExpressExhibitImporter\Controller\IndexController::class,'mapLocationList'))->invoke($controller,$markers,true);
+$locationEntity=new \Omeka\Entity\SitePageBlock(['html'=>$locationHtml]);
+$layout->onHydrate($locationEntity,new \Omeka\Stdlib\ErrorStore());
+$locationRendered=$layout->render($renderer,new \Omeka\Api\Representation\SitePageBlockRepresentation($locationEntity));
+$locationDoc=new \DOMDocument();
+$locationDoc->loadHTML('<?xml encoding="UTF-8">'.$locationRendered,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+captionCheck($locationDoc->getElementsByTagName('li')->length===3 && str_contains($locationDoc->textContent,'First & <site>'),'Omeka purifier preserves the ordered accessible location list and escaped titles');
+$mapBlock=(new \ReflectionMethod(\ExpressExhibitImporter\Controller\IndexController::class,'nativeMapBlock'))->invoke($controller,$markers);
+$mapData=json_decode($mapBlock['o:data']['overlays'][0]['geojson'],true,16,JSON_THROW_ON_ERROR);
+captionCheck($mapData['features'][0]['properties']['caption']==="First & second\nAnother paragraph" && $mapData['features'][0]['geometry']['coordinates']===[-124,40] && count($mapData['features'])===3,'GeoJSON preserves caption text, coordinate order and overlapping occurrences');
+$mapping=getenv('MAPPING_SOURCE_DIR');
+if ($mapping) {
+    require $mapping.'/src/Form/Fieldset/DefaultViewFieldset.php';
+    require $mapping.'/src/Form/Fieldset/OverlaysFieldset.php';
+    require $mapping.'/src/Form/Fieldset/TimelineFieldset.php';
+    require $mapping.'/src/Form/BlockLayoutMapForm.php';
+    require $mapping.'/src/Site/BlockLayout/AbstractMap.php';
+    require $mapping.'/src/Site/BlockLayout/Map.php';
+    $form=new \Mapping\Form\BlockLayoutMapForm();
+    $form->fields=[
+        'default_view'=>new \Mapping\Form\Fieldset\DefaultViewFieldset(),
+        'overlays'=>new \Mapping\Form\Fieldset\OverlaysFieldset(),
+        'timeline'=>new \Mapping\Form\Fieldset\TimelineFieldset(),
+    ];
+    $formManager=new class($form) {
+        private $form;
+        public function __construct($form) { $this->form=$form; }
+        public function get($name) { return $this->form; }
+    };
+    $mapLayout=new \Mapping\Site\BlockLayout\Map();
+    $mapLayout->setFormElementManager($formManager);
+    $mapLayout->setModuleManager(new \Omeka\Module\Manager());
+    $mapEntity=new \Omeka\Entity\SitePageBlock($mapBlock['o:data']);
+    $mapLayout->onHydrate($mapEntity,new \Omeka\Stdlib\ErrorStore());
+    $renderedMap=$mapLayout->render($renderer,new \Omeka\Api\Representation\SitePageBlockRepresentation($mapEntity));
+    $renderedDoc=new \DOMDocument();
+    $renderedDoc->loadHTML($renderedMap,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING);
+    $mapNode=(new \DOMXPath($renderedDoc))->query('//*[contains(concat(" ",normalize-space(@class)," ")," mapping-map ")]')->item(0);
+    $renderedData=json_decode($mapNode->getAttribute('data-data'),true,32,JSON_THROW_ON_ERROR);
+    captionCheck($renderedData['bounds']==='-124,40,-123,41' && $renderedData['overlays'][0]['open'] && json_decode($renderedData['overlays'][0]['geojson'],true,16,JSON_THROW_ON_ERROR)===$mapData,'Mapping 2.4.1 hydrates and renders the page-local GeoJSON overlay and bounds');
+    captionCheck(json_decode($mapNode->getAttribute('data-items-query'),true,16,JSON_THROW_ON_ERROR)===['id'=>0],'native map block does not attach or query shared item features');
+} else {
+    echo "Mapping integration tests skipped: set MAPPING_SOURCE_DIR.\n";
+}
 echo "Omeka 4.1.1 core purifier integration tests passed (isolated service stubs; no database).\n";
 }
