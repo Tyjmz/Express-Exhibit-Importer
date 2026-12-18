@@ -1,4 +1,4 @@
-# Express Exhibit Importer 0.0.9.6
+# Express Exhibit Importer 0.0.9.7
 
 Author: Tyler M. James. License: GPL-3.0-or-later.
 
@@ -34,7 +34,7 @@ Place the module in `modules/ExpressExhibitImporter` within an Omeka S installat
 
 ## Runtime testing
 
-The project lead confirmed TimelineJS detection, link fallback, and the 0.0.9.4 admin label in an earlier runtime build. Source DOM inspection confirmed the Design in Research Bibliography page has an empty `exhibit-blocks` container; the title-only approval workflow and integrated direct-PDF matching, PDF/video, media, caption, footnote, and native Mapping changes require Omeka Test Center verification. Confirm historical direct-PDF source mappings, Classic Importer endpoint and file metadata fields, native PDF attachment rendering, mixed PDF/video blocks, video ordering and captions, exact gallery matching, map item and media mappings, overlapping markers, keyboard access, unavailable tiles, and active/inactive Mapping fallback rendering. Also verify explicit empty-page approval in batch/single-page workflows, reference text and labeled original-page links under the site's HTML purifier settings, TimelineJS fallback, administrator embed review, and navigation. No private API resources or credentials are used.
+The project lead confirmed TimelineJS detection, link fallback, and the 0.0.9.4 admin label in an earlier runtime build. In the latest local Omeka testing-center run, the HSU Rare Books preflight improved from 5/10 pages to 8/10 after an external Omeka2Importer patch recovered 82/82 media records; no Omeka2Importer code or archival records are changed by this project. After PR #23 resolved the remaining filename and equivalent-media selection blockers, all 10 exhibition pages were created (IDs 144–153). Visual inspection confirmed images, galleries, captions, and narrative content render. These results verify the tested exhibition only. Attachment-by-attachment media fidelity and accessibility verification remain outstanding, as do broader compatibility and production-readiness checks.
 
 Version 0.0.9 was successfully runtime-verified against the source directory. The source contained 19 exhibitions: 17 publicly available and two private. The module discovered all 17 public exhibitions and accurately reported the unauthenticated source count. Independent cURL checks confirmed the directory count and HTTP 404 responses for the private exhibitions; the project lead subsequently confirmed their private status in the source administrative dashboard. No discovery bug was demonstrated. The module respects source visibility restrictions and currently supports publicly accessible exhibitions only.
 
@@ -47,11 +47,13 @@ The test also verified duplicate page prevention, recognition of an existing exh
 - Only publicly accessible exhibitions are supported; the module respects source visibility restrictions. Discovery is heuristic, and network or page-layout changes can affect results.
 - Image orientation issues were observed in the local thumbnail-generation environment.
 - Alternative text requires human review.
-- Equivalent duplicate media require administrator selection and confirmation; conflicting visibility, metadata, accessibility information, provenance, or checksums remain blocked.
-- Landing extraction is limited to supported content containers and safe formatting; unusual theme structures and footnote fragments outside preserved page content require manual review. Duplicate local media records remain ambiguous even when filenames or image URLs are identical: no verified local-original checksum mechanism is present, so the importer does not infer that archival records are interchangeable.
+- Equivalent duplicate media candidates can be selected only after their provenance, ownership, visibility, metadata, accessibility information, and checksums verify; creation requires administrator confirmation and repeats those checks.
+- Landing extraction is limited to supported content containers and safe formatting; unusual theme structures and footnote fragments outside preserved page content require manual review.
 - Automatic rollback is not yet implemented.
 - Only exact Omeka Classic PdfEmbed viewer paths and HTTPS `archive.org/embed/IDENTIFIER` video URLs are recognized. PDF records without verified Classic metadata, a unique local PDF match, ownership, or PDF MIME type block creation. PDF object support is limited to the structure described above; other objects, video and multimedia providers remain unsupported and require source-page review. External embeds are never rendered as iframes.
 - Unsupported source layouts are not converted automatically. Review the source block and its interactive content before attempting a migration; source HTML is needed to validate any layout-specific support.
+- Attachment-by-attachment fidelity and accessibility verification remain outstanding. Visual review confirmed representative images, galleries, captions, and narrative content, but not every attachment or accessibility requirement.
+- The separate development branch adding whole-operation time, request, and memory budgets and explicit approval of non-exact single-media fallbacks is not included in this release candidate; it requires conflict-resolved integration and runtime verification before consideration.
 - Broader pagination, compatibility, regression, security, and accessibility testing remain outstanding.
 
 ## Automated tests

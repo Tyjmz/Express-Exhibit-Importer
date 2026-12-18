@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.0.9.7 (release candidate)
+
+- Consolidate the tested PDF attachment, native Mapping-compatible map, provenance/checksum, archival filename, equivalent-media selection, caption, ordering, and security improvements on top of main.
+- Runtime evidence for the HSU Rare Books exhibition: the original preflight passed 5/10 pages; an external Omeka2Importer patch recovered 82/82 media records; the importer preflight then passed 8/10 pages. Following PR #23's filename and equivalent-media selection fixes, all 10 pages were created in the local Omeka testing center (IDs 144–153), with images, galleries, captions, and narratives confirmed by visual inspection.
+- Attachment-by-attachment media fidelity and accessibility verification remain outstanding. The runtime evidence applies to this exhibition only; this release candidate is experimental and is not production-ready.
 
 - Accept archival Unicode and punctuation-rich image filenames, including colons, as literal comparison metadata. Reject path separators and control characters without parsing a filename as a URL; keep PNG original MIME, size, Classic MD5, local SHA-256, source mapping, ownership, visibility, and read-budget verification independent of JPEG thumbnail derivatives. The previous image filename check excluded `:` and therefore rejected names such as `Robe à la Française Date: ca. 1770...png`.
 - When multiple local media records match one verified Classic image, expose an equivalent-media choice only after the Classic file identity, unique source-specific parent mapping and reverse ownership, MIME, size, MD5, local SHA-256, visibility, metadata, and accessible alt text/language all verify. Require an explicit media selection and administrator confirmation, identify each candidate in preflight, bind the selection and evidence into the fingerprint, and repeat verification before creation. Conflicting or over-budget candidates remain blocked; archival records are never changed. Synthetic tests only; Omeka Test Center verification remains outstanding.

@@ -3278,7 +3278,7 @@ class IndexController extends AbstractActionController
     private static function sourceRequest($host,$path,$ip,$timeoutMs=null)
     {
         $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $retryAfter=null; $responseStatus=0; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.6',
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.7',
             CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$retryAfter,&$responseStatus,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }
