@@ -712,12 +712,8 @@ multimediaCheck(strpos($videoTextVideoHtml,'synthetic-first')<strpos($videoTextV
 $emptyPage=$videoOnly;
 $emptyPage->html='<h1>Empty page</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"></div></div></div>';
 $emptyPagePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptyPage,'example.omeka.net','/exhibits/show/synthetic/empty','https://example.omeka.net');
-try {
-    (new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyPage,$emptyPagePreview);
-    throw new RuntimeException('FAIL: an empty source page was accepted');
-} catch (RuntimeException $e) {
-    multimediaCheck(str_contains($e->getMessage(),'Block 1 (layout "exhibit-block layout-file-text"; attachment types: none detected): Empty source block was omitted') && str_contains($e->getMessage(),'No importable substantive content remains'),'attachmentless empty pages remain blocked with explicit omitted-block diagnostics');
-}
+$emptyPagePlan=(new ReflectionMethod(IndexController::class,'plan'))->invoke($emptyPage,$emptyPagePreview);
+multimediaCheck($emptyPagePreview['empty_source'] && $emptyPagePlan['requires_empty_page_review'] && count($emptyPagePlan['blocks'])===1 && $emptyPagePlan['blocks'][0]['o:layout']==='pageTitle','attachmentless structurally empty blocks require explicit title-only-page approval');
 $emptySourceController=new MultimediaController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
 $emptySourceController->html=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks.html');
 $emptySourcePreview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($emptySourceController,'example.omeka.net','/exhibits/show/synthetic/bibliography','https://example.omeka.net');

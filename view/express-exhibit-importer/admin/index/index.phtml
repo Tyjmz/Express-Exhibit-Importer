@@ -1,6 +1,6 @@
 <?php $e = fn($v) => $this->escapeHtml($v); $action=$this->url('admin/express-exhibit-importer'); ?>
 <?= $this->pageTitle('Express Exhibit Importer') ?>
-<p>Version 0.0.9.7 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
+<p>Version 0.0.9.8 — Experimental exhibition batch creation. Discovery is read-only. Creation requires confirmation and a private site.</p>
 <form method="get" action="<?= $e($action) ?>">
 <label for="eei-source">Omeka.net source website</label>
 <input id="eei-source" name="source" type="url" required value="<?= $e($source) ?>">

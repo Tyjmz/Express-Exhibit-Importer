@@ -516,15 +516,26 @@ class IndexController extends AbstractActionController
         $title = trim($xp->query('//h1')->item(0)?->textContent ?? $doc->title ?? '');
         $blocks = $xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]',$root);
         $emptySource=$selector==='//*[@id="exhibit-blocks"]' && $blocks->length===0;
+        if (!$emptySource && $selector==='//*[@id="exhibit-blocks"]' && $blocks->length===1) {
+            $onlyBlock=$blocks->item(0);
+            $substantive=$xp->query('.//text()[normalize-space(.)!=""]',$onlyBlock);
+            $media=$xp->query('.//img | .//iframe | .//object | .//embed | .//video | .//audio | .//canvas | .//svg',$onlyBlock);
+            $links=$xp->query('.//a[@href]',$onlyBlock);
+            if ($substantive->length===0 && $media->length===0 && $links->length===0) $emptySource=true;
+        }
         if ($emptySource) {
             foreach ($root->childNodes as $child) {
+                if ($child instanceof \DOMElement
+                    && preg_match('~(?:^|\s)exhibit-block(?:\s|$)~',(string)$child->getAttribute('class'))) {
+                    continue;
+                }
                 if ($child instanceof \DOMElement
                     || $child instanceof \DOMText && preg_replace('/[\s\x{00a0}\x{200b}\x{feff}]+/u','',(string)$child->nodeValue)!=='') {
                     $emptySource=false;
                     break;
                 }
             }
-            if ($emptySource && $xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]')->length) {
+            if ($emptySource && $blocks->length===0 && $xp->query('//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-block ")]')->length) {
                 $emptySource=false;
             }
             $content=$xp->query('//*[@id="content"]')->item(0) ?? $xp->query('//body')->item(0);
@@ -603,15 +614,16 @@ class IndexController extends AbstractActionController
             foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-items ") or contains(concat(" ",normalize-space(@class)," ")," gallery ")]',$node) as $layout) {
                 $b['settings'][]=$layout->getAttribute('class');
             }
-            foreach ($xp->query('.//object[not(ancestor::object)] | .//embed[not(ancestor::object)] | .//video[not(ancestor::object)] | .//audio[not(ancestor::object)]',$node) as $unsupported) {
+            foreach ($xp->query('.//object[not(ancestor::object)] | .//embed[not(ancestor::object)] | .//video[not(ancestor::object)]',$node) as $unsupported) {
                 if ($unsupported->tagName==='object'
                     && !$xp->query('ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$unsupported)->length
                     && self::describePdfObject($unsupported,$host,$pageUrl)['valid']) continue;
                 $b['unsupported_media'][]=['type'=>strtolower($unsupported->tagName),'title'=>$unsupported->tagName==='object'?'Object attachment':(trim($unsupported->getAttribute('title'))?:'Untitled media')];
             }
-            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
+            $mediaNodes=iterator_to_array($xp->query('.//a[@href][.//img][not(ancestor::object)] | .//iframe[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//object[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])] | .//audio[not(ancestor::object) and not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")])]',$node));
             $mediaNodes=array_values(array_filter($mediaNodes,function($mediaNode) use ($host) {
                 if (in_array(strtolower($mediaNode->nodeName),['iframe','object'],true)) return true;
+                if (strtolower($mediaNode->nodeName)==='audio') return true;
                 if ($this->itemId($mediaNode->getAttribute('href'),$host)!==null) return true;
                 return $this->hasExhibitItemAncestor($mediaNode);
             }));
@@ -649,6 +661,22 @@ class IndexController extends AbstractActionController
                         }
                         $b['embeds'][]=$embed;
                     }
+                    continue;
+                }
+                if ($mediaNode instanceof \DOMElement && strtolower($mediaNode->tagName)==='audio') {
+                    $src=trim($mediaNode->getAttribute('src'));
+                    $fallback=$mediaNode->getElementsByTagName('a')->item(0);
+                    $filename=$fallback instanceof \DOMElement ? trim($fallback->textContent) : '';
+                    $b['attachments'][]=[
+                        'type'=>'audio',
+                        'id'=>$this->mediaItemIdForNode($xp,$mediaNode,$node,$host),
+                        'caption'=>$captionHtml,
+                        'alt'=>null,
+                        'class'=>$mediaNode->getAttribute('class'),
+                        'src'=>$src,
+                        'path'=>parse_url($src,PHP_URL_PATH) ?: '',
+                        'fallback_filename'=>self::validAudioFilename($filename)?$filename:null,
+                    ];
                     continue;
                 }
                 $id=$this->itemId($mediaNode->getAttribute('href'),$host);
@@ -1237,7 +1265,11 @@ class IndexController extends AbstractActionController
                 if (($a['type']??'image')==='pdf' && array_key_exists('historical_source',$a) && $a['historical_source']===null) {
                     throw new \RuntimeException('PDF viewer title contains an invalid historical source URL.');
                 }
-                if (($a['type']??'image')==='pdf' && ($a['id']===null || isset($a['historical_source']))) {
+                if (($a['type']??'image')==='audio') {
+                    $resolution=$this->resolveAudioBySource($host,$a['src']??'',$sourceRoot,$a['fallback_filename']??null);
+                    $item=$resolution['item'];
+                    $remoteItemId=$resolution['remote_item_id'];
+                } elseif (($a['type']??'image')==='pdf' && ($a['id']===null || isset($a['historical_source']))) {
                     $resolution=$this->resolvePdfBySource($host,$a['historical_source']??$a['src']??'',$sourceRoot,isset($a['historical_source'])?$a['src']:null,$a['id'],$a['fallback_filename']??null);
                     $item=$resolution['item'];
                     $remoteItemId=$resolution['remote_item_id'];
@@ -1857,7 +1889,8 @@ class IndexController extends AbstractActionController
         $filename=$file['original_filename']??null;
         $mime=strtolower((string)($file['mime_type']??''));
         $mediaLabel=$context==='map'?'map media':'image media';
-        if (!self::validImageFilename($filename,$mime)) {
+        $renamedPngWithImageExtension=$mime==='image/png' && is_string($filename) && preg_match('~\.jpe?g$~iD',$filename)===1;
+        if (!self::validImageFilename($filename,$mime) && !$renamedPngWithImageExtension) {
             throw new MediaResolutionException('Missing '.$mediaLabel.': no supported Classic image filename is available.','missing',$itemId);
         }
         $originals=[];
@@ -1876,11 +1909,18 @@ class IndexController extends AbstractActionController
         }
         if ($originalCount!==1 || $filenameCount!==1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': Classic original URL or filename is not unique.','ambiguous',$itemId);
         $candidates=[];
+        $exactFilenameMatches=[];
         foreach ($media as $localMedia) {
-            if (method_exists($localMedia,'source') && $localMedia->source()===$filename) $candidates[]=$localMedia;
+            if (method_exists($localMedia,'source') && $localMedia->source()===$filename) $exactFilenameMatches[]=$localMedia;
+            if (!method_exists($localMedia,'item') || !$localMedia->item() || (int)$localMedia->item()->id()!==$itemId) continue;
+            if (!method_exists($localMedia,'mediaType') || strtolower((string)$localMedia->mediaType())!==$mime) continue;
+            if (!method_exists($localMedia,'hasThumbnails') || !$localMedia->hasThumbnails()) continue;
+            $candidates[]=$localMedia;
         }
-        if (count($candidates)>1) throw new MediaResolutionException('Ambiguous '.$mediaLabel.': multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$candidates));
-        if (!$candidates) throw new MediaResolutionException('Missing '.$mediaLabel.': no local image has the Classic filename.','missing',$itemId);
+        if (count($exactFilenameMatches)>1) {
+            throw new MediaResolutionException('Ambiguous '.$mediaLabel.': multiple local images have the Classic filename.','ambiguous',$itemId,array_map(fn($m)=>(int)$m->id(),$exactFilenameMatches));
+        }
+        if (!$candidates) throw new MediaResolutionException('Missing '.$mediaLabel.': no item-owned local image has the verified Classic MIME type.','missing',$itemId);
         $source='https://'.$host;
         $mappings=$this->db->fetchAllAssociative(
             'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
@@ -1895,19 +1935,135 @@ class IndexController extends AbstractActionController
         $local=$candidates[0];
         if (!method_exists($local,'hasThumbnails') || !$local->hasThumbnails()) throw new \RuntimeException('Image checksum candidate has no local thumbnail.');
         $this->imageChecksumStarted=hrtime(true);
+        $verified=[];
+        $candidateErrors=[];
         try {
-            $this->verifyChecksumCandidate($local,$file,[$mime],'Image',$itemId,$filename);
+            foreach ($candidates as $candidate) {
+                try {
+                    $allowedSources=[(string)(method_exists($candidate,'source')?$candidate->source():'')];
+                    $this->verifyChecksumCandidate($candidate,$file,[$mime],'Image',$itemId,$filename,$allowedSources);
+                    $verified[]=$candidate;
+                } catch (\RuntimeException $e) {
+                    $candidateErrors[]=$e;
+                    continue;
+                }
+            }
         } finally {
             $this->imageChecksumElapsed+=hrtime(true)-$this->imageChecksumStarted;
             $this->imageChecksumStarted=null;
         }
+        if (count($verified)!==1) {
+            foreach ($candidateErrors as $candidateError) {
+                if (str_contains($candidateError->getMessage(),'file read budget')
+                    || str_contains($candidateError->getMessage(),'30-second')
+                    || str_contains($candidateError->getMessage(),'time limit')) {
+                    throw $candidateError;
+                }
+            }
+            throw new MediaResolutionException(
+                count($verified)>1?'Ambiguous '.$mediaLabel.': multiple item-owned local images match the Classic file checksums.':'Missing '.$mediaLabel.': Classic checksum verification failed or no item-owned local image matches the Classic MIME, size and checksums.',
+                count($verified)>1?'ambiguous':'missing',
+                $itemId,
+                array_map(fn($m)=>(int)$m->id(),$verified)
+            );
+        }
+        $local=$verified[0];
         $evidence=hash('sha256',json_encode([$identity,$original,$remoteItemId,(int)$file['id'],$filename,(int)$file['size'],strtolower($file['authentication']),(int)$local->id(),strtolower($local->sha256())],JSON_THROW_ON_ERROR));
-        return ['media'=>$local,'remote_file_id'=>(int)$file['id'],'method'=>'Exact Classic image URL and legacy MD5 with verified local SHA-256','evidence_fingerprint'=>$evidence];
+        return ['media'=>$local,'remote_file_id'=>(int)$file['id'],'method'=>'Renamed or mismatched archival filename; Classic MIME, size, legacy MD5 and local SHA-256 verified','evidence_fingerprint'=>$evidence];
     }
     private static function isPdfMedia($media): bool
     {
         return is_object($media) && method_exists($media,'mediaType')
             && in_array(strtolower((string)$media->mediaType()),['application/pdf','application/x-pdf'],true);
+    }
+    private static function validAudioFilename($filename): bool
+    {
+        return is_string($filename) && strlen($filename)<=255
+            && trim($filename)===$filename
+            && preg_match('~^[^/\\\\\x00-\x1f\x7f]+\.mp3$~iD',$filename)===1;
+    }
+    private function resolveAudioBySource($host,$audioUrl,$source,$fallbackFilename=null)
+    {
+        $parts=parse_url($audioUrl);
+        if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
+            || strtolower($parts['host'])!==strtolower($host)
+            || !preg_match('~\.mp3$~iD',rawurldecode($parts['path']??''))) {
+            throw new MediaResolutionException('Missing audio media: the source is not a validated HTTPS MP3 URL.','missing',0,[],'audio');
+        }
+        $identity=self::mediaUrlIdentity($audioUrl,$host);
+        if ($identity===null) throw new MediaResolutionException('Missing audio media: the MP3 source URL could not be normalized safely.','missing',0,[],'audio');
+        $urlFilename=rawurldecode(basename($parts['path']));
+        $filenames=[];
+        if (self::validAudioFilename($urlFilename)) $filenames[strtolower($urlFilename)]=true;
+        if (self::validAudioFilename($fallbackFilename)) $filenames[strtolower($fallbackFilename)]=true;
+        if (!$filenames) throw new MediaResolutionException('Missing audio media: no safe MP3 filename is available.','missing',0,[],'audio');
+        $candidates=$this->db->fetchAllAssociative(
+            'SELECT DISTINCT m.id AS media_id, m.item_id, m.source, m.media_type FROM media m INNER JOIN item i ON i.id = m.item_id INNER JOIN omekaimport_record r ON r.item_id = m.item_id WHERE LOWER(m.media_type) IN (?, ?, ?, ?, ?) AND m.source IS NOT NULL AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+            ['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3',$source.'/api',$source.'/api/','item']
+        );
+        $matches=[];
+        foreach ($candidates as $candidate) {
+            if (!isset($candidate['media_id'],$candidate['item_id'],$candidate['source'],$candidate['media_type'])
+                || !ctype_digit((string)$candidate['media_id']) || !ctype_digit((string)$candidate['item_id'])) continue;
+            $sourceValue=(string)$candidate['source'];
+            $localFilename=preg_match('~^(?:https?:)?//~i',$sourceValue)
+                ? rawurldecode(basename((string)parse_url($sourceValue,PHP_URL_PATH)))
+                : $sourceValue;
+            if (!isset($filenames[strtolower($localFilename)])) continue;
+            $itemId=(int)$candidate['item_id'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            if (count($mappings)!==1 || !isset($mappings[0]['remote_id'])) continue;
+            $remoteId=(int)$mappings[0]['remote_id'];
+            $owners=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.item_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.endpoint IN (?, ?) AND r.remote_type = ? AND r.remote_id = ?',
+                [$source.'/api',$source.'/api/','item',$remoteId]
+            );
+            if (count($owners)!==1 || (int)($owners[0]['item_id']??0)!==$itemId) continue;
+            $files=$this->remoteFiles($host,$remoteId);
+            $fileMatches=[];
+            foreach ($files as $file) {
+                $originals=self::fileUrlValues($file['file_urls']['original']??null);
+                $originalMatched=false;
+                foreach ($originals as $original) {
+                    if (self::mediaUrlIdentity($original,$host)===$identity) {
+                        $originalMatched=true;
+                        break;
+                    }
+                }
+                if (!$originalMatched) continue;
+                if (($file['mime_type']??null)===null || !in_array(strtolower((string)$file['mime_type']),['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3'],true)) continue;
+                if (($file['original_filename']??null)!==$localFilename && ($file['original_filename']??null)!==$fallbackFilename) continue;
+                $fileMatches[]=$file;
+            }
+            if (count($fileMatches)!==1) continue;
+            $file=$fileMatches[0];
+            $item=$this->api->read('items',$itemId)->getContent();
+            if ((int)$item->id()!==$itemId || !is_iterable($item->media())) continue;
+            $mediaMatches=[];
+            foreach ($item->media() as $media) {
+                if ((int)$media->id()!==(int)$candidate['media_id']) continue;
+                if (!method_exists($media,'item') || (int)$media->item()->id()!==$itemId) continue;
+                if (!method_exists($media,'mediaType') || !in_array(strtolower((string)$media->mediaType()),['audio/mpeg','audio/mp3','audio/mpeg3','audio/x-mpeg','audio/x-mpeg-3'],true)) continue;
+                if (method_exists($media,'size') && (string)$media->size()!==(string)($file['size']??'')) continue;
+                $mediaMatches[]=$media;
+            }
+            if (count($mediaMatches)!==1) continue;
+            $matches[]=['item'=>$item,'media'=>$mediaMatches[0],'remote_item_id'=>$remoteId,'method'=>'Exact Classic MP3 URL, filename, MIME, size and source-specific ownership'];
+        }
+        if (count($matches)!==1) {
+            throw new MediaResolutionException(
+                count($matches)>1?'Ambiguous audio media: multiple verified Classic MP3 records exist.':'Missing audio media: no unambiguously verified Classic MP3 record exists.',
+                count($matches)>1?'ambiguous':'missing',
+                0,
+                array_values(array_unique(array_map(fn($match)=>(int)$match['media']->id(),$matches))),
+                'audio'
+            );
+        }
+        return $matches[0];
     }
     private function resolvePdfMedia($host,$remoteItemId,$pdfUrl,$item)
     {
@@ -2900,7 +3056,15 @@ class IndexController extends AbstractActionController
         foreach ($xp->query($query,$root) as $caption) {
             $text=html_entity_decode((string)$caption->textContent,ENT_QUOTES|ENT_HTML5,'UTF-8');
             $text=preg_replace('/[\s\x{00a0}\x{00ad}\x{2007}\x{202f}\x{200b}\x{2060}\x{feff}]+/u','',$text);
-            if ($text!=='') $containers[]=$caption;
+            if ($text==='') continue;
+            $nested=false;
+            foreach ($xp->query('.//*[contains(concat(" ",normalize-space(@class)," ")," exhibit-item-caption ")]',$caption) as $nestedCaption) {
+                if ($nestedCaption=== $caption) continue;
+                $nestedText=html_entity_decode((string)$nestedCaption->textContent,ENT_QUOTES|ENT_HTML5,'UTF-8');
+                $nestedText=preg_replace('/[\s\x{00a0}\x{00ad}\x{2007}\x{202f}\x{200b}\x{2060}\x{feff}]+/u','',$nestedText);
+                if ($nestedText!=='') { $nested=true; break; }
+            }
+            if (!$nested) $containers[]=$caption;
         }
         return $containers;
     }
@@ -3303,7 +3467,7 @@ class IndexController extends AbstractActionController
     private static function sourceRequest($host,$path,$ip,$timeoutMs=null)
     {
         $ch=curl_init('https://'.$host.$path); $body=''; $location=null; $retryAfter=null; $responseStatus=0; $headerBytes=0; $headersTooLarge=false;
-        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.7',
+        curl_setopt_array($ch,[CURLOPT_FOLLOWLOCATION=>false,CURLOPT_CONNECTTIMEOUT=>8,CURLOPT_TIMEOUT=>15,CURLOPT_RESOLVE=>[$host.':443:'.$ip],CURLOPT_PROXY=>'',CURLOPT_USERAGENT=>'ExpressExhibitImporter/0.0.9.8',
             CURLOPT_HEADERFUNCTION=>function($ch,$header) use (&$location,&$retryAfter,&$responseStatus,&$headerBytes,&$headersTooLarge) {
                 $headerBytes+=strlen($header);
                 if ($headerBytes>65536) { $headersTooLarge=true; return 0; }

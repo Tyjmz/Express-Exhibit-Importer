@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.0.9.8 (candidate)
 
+- Version 0.0.9.8 adds encoded PdfEmbed exact-file resolution, leaf-level sibling and nested-caption association, native MP3 attachment support, checksum verification for renamed mismatched image filenames, and the existing explicit administrator approval gate for structurally empty source pages. Synthetic offline fixtures cover the Northwestern California evidence patterns; live Omeka runtime verification remains outstanding.
 - Preserve allowlisted YouTube playback and playlist parameters in administrator diagnostics while continuing to omit arbitrary query strings and credentials. Regression tests separate preflight diagnostics, planned captions, and Omeka purifier behavior; Omeka integration verification requires the pinned local Omeka and HTML Purifier sources.
 
 ## 0.0.9.7 (release candidate)
