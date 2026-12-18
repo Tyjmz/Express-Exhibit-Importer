@@ -2544,6 +2544,30 @@ class IndexController extends AbstractActionController
         elseif (isset($parts['scheme'])) $result.='//';
         return $result.($parts['path']??'');
     }
+    private static function diagnosticQuery(array $parts): string
+    {
+        $host=strtolower((string)($parts['host']??''));
+        $path=(string)($parts['path']??'');
+        $youtubeHost=in_array($host,['youtube.com','www.youtube.com','m.youtube.com','youtu.be'],true);
+        $youtubePath=$host==='youtu.be'
+            ? preg_match('~^/[A-Za-z0-9_-]+/?$~D',$path)===1
+            : in_array($path,['/watch','/playlist'],true)
+                || preg_match('~^/(?:shorts|embed|live)/[A-Za-z0-9_-]+/?$~D',$path)===1;
+        if (!$youtubeHost || !$youtubePath || isset($parts['port']) && (int)$parts['port']!==443) return '';
+        $allowed=['v','t','start','end','list','index','start_radio','rv','playlist','time_continue'];
+        $pairs=[]; $seen=[];
+        foreach (explode('&',(string)($parts['query']??'')) as $pair) {
+            if ($pair==='' || strlen($pair)>1024) continue;
+            [$key,$value]=array_pad(explode('=',$pair,2),2,'');
+            $name=strtolower(rawurldecode(str_replace('+',' ',$key)));
+            $decodedValue=rawurldecode(str_replace('+',' ',$value));
+            if (!in_array($name,$allowed,true) || isset($seen[$name])
+                || strlen($decodedValue)>256 || preg_match('~[\x00-\x1f\x7f]~',$decodedValue)) continue;
+            $seen[$name]=true;
+            $pairs[]=$pair;
+        }
+        return implode('&',$pairs);
+    }
     private static function diagnosticUrl($url)
     {
         if (!is_string($url) || $url==='') return '';
@@ -2553,7 +2577,8 @@ class IndexController extends AbstractActionController
         if (isset($parts['scheme'])) $result.=$parts['scheme'].':';
         if (isset($parts['host'])) $result.='//'.$parts['host'].(isset($parts['port'])?':'.$parts['port']:'');
         elseif (isset($parts['scheme'])) $result.='//';
-        return $result.($parts['path']??'');
+        $query=self::diagnosticQuery($parts);
+        return $result.($parts['path']??'').($query!==''?'?'.$query:'');
     }
     private static function diagnosticHtml($html)
     {

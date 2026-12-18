@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Preserve allowlisted YouTube playback and playlist parameters in administrator diagnostics while continuing to omit arbitrary query strings and credentials. Regression tests separate preflight diagnostics, planned captions, and Omeka purifier behavior; Omeka integration verification requires the pinned local Omeka and HTML Purifier sources.
+
 ## 0.0.9.7 (release candidate)
 
 - Consolidate the tested PDF attachment, native Mapping-compatible map, provenance/checksum, archival filename, equivalent-media selection, caption, ordering, and security improvements on top of main.
