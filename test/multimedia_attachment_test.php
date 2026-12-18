@@ -116,6 +116,7 @@ class MapFixtureManager {
 class MultimediaController extends IndexController {
     public $html;
     public $records=[];
+    public $recordsByPage=null;
     public $recordsByItem=null;
     public $queries=[];
     public $rateLimited=false;
@@ -130,6 +131,10 @@ class MultimediaController extends IndexController {
         $this->queries[]=$path;
         if ($this->rateLimited) throw new \ExpressExhibitImporter\Controller\SourceRateLimitException('HTTP 429');
         if ($this->apiFailure) throw new RuntimeException('Synthetic API failure.');
+        if ($this->recordsByPage!==null) {
+            parse_str((string)parse_url($path,PHP_URL_QUERY),$query);
+            return $this->recordsByPage[(int)$query['page']]??[];
+        }
         if ($this->recordsByItem!==null) {
             parse_str((string)parse_url($path,PHP_URL_QUERY),$query);
             return $this->recordsByItem[(int)$query['item']]??[];
@@ -235,11 +240,11 @@ function directPdfController($sourceUrl,array $localRows,array $mappingRows,arra
     $controller->html='<h1>Direct synthetic PDF</h1><div id="exhibit-blocks"><div class="exhibit-block layout-file-text"><div class="exhibit-items left"><div class="exhibit-item"><iframe title="Direct synthetic PDF" src="'.htmlspecialchars($sourceUrl,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'"></iframe><div class="exhibit-item-caption">Direct PDF caption and attribution.</div></div><div class="exhibit-item"><iframe title="Synthetic Internet Archive video" src="https://archive.org/embed/synthetic-mixed-video"></iframe><div class="exhibit-item-caption">Mixed video caption.</div></div></div><p>Mixed PDF/video narrative in source order.</p></div></div>';
     return [$controller,$item,$database];
 }
-function multimediaPlan($controller,$html=null) {
+function multimediaPlan($controller,$html=null,$equivalentChoices=[]) {
     if ($html!==null) $controller->html=$html;
     elseif (empty($controller->html)) $controller->html=file_get_contents(__DIR__.'/fixtures/pdf-archive-media.html');
     $preview=(new ReflectionMethod(IndexController::class,'preview'))->invoke($controller,'example.omeka.net','/exhibits/show/synthetic/multimedia','https://example.omeka.net');
-    return [$preview,(new ReflectionMethod(IndexController::class,'plan'))->invoke($controller,$preview)];
+    return [$preview,(new ReflectionMethod(IndexController::class,'plan'))->invoke($controller,$preview,$equivalentChoices)];
 }
 function pdfRecord($mime='application/pdf',$filename='synthetic-document.pdf',$url='https://example.omeka.net/files/original/synthetic-document.pdf',$item=42,$id=901) {
     return ['id'=>$id,'item'=>['id'=>$item],'mime_type'=>$mime,'original_filename'=>$filename,'file_urls'=>['original'=>$url]];
@@ -293,10 +298,21 @@ class ChecksumFixtureMedia extends MultimediaMedia {
     public $hash;
     public $length;
     public $original=true;
+    public $visibility=true;
+    public $metadata=[];
+    public $alternateText=null;
+    public $language=null;
+    public $title=null;
     public function filename() { return $this->fileName; }
     public function sha256() { return $this->hash; }
     public function size() { return $this->length; }
     public function hasOriginal() { return $this->original; }
+    public function isPublic() { return $this->visibility; }
+    public function mediaData() { return $this->metadata; }
+    public function altText() { return $this->alternateText; }
+    public function altTextResolved() { return $this->alternateText; }
+    public function lang() { return $this->language; }
+    public function displayTitle() { return $this->title??$this->source(); }
 }
 class ObjectFixtureApi {
     public $items=[];
@@ -356,6 +372,53 @@ function checksumFixtureController($root,$bytes) {
     $controller->recordsByItem[42]=[array_merge(pdfRecord('application/pdf',$filename,$pdf,42,901),['stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes)])];
     (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($controller,new \Omeka\File\Store\Local($root));
     return [$controller,$db,$api,$media];
+}
+function checksumImageRecord($id,$filename,$bytes,$thumbnail,$original,$mime='image/png',$item=42) {
+    return [
+        'id'=>$id,'item'=>['id'=>$item],'mime_type'=>$mime,'original_filename'=>$filename,
+        'stored'=>true,'size'=>strlen($bytes),'authentication'=>hash('md5',$bytes),
+        'file_urls'=>['thumbnail'=>$thumbnail,'original'=>$original],
+    ];
+}
+function checksumImageController(array $records,array $mediaSpecs,string $localBytes,array $captions=[]) {
+    $root=tempnam(sys_get_temp_dir(),'eei-image-equivalent-');
+    if ($root===false || !unlink($root) || !mkdir($root) || !mkdir($root.'/original')) throw new RuntimeException('Cannot create isolated image checksum fixture.');
+    if (file_put_contents($root.'/original/equivalent.png',$localBytes)!==strlen($localBytes)) throw new RuntimeException('Cannot write isolated image checksum fixture.');
+    $database=new ObjectFixtureDatabase();
+    $database->candidateMappings[700]=[['remote_id'=>42]];
+    $database->candidateOwners[42]=[['item_id'=>700]];
+    $api=new ObjectFixtureApi();
+    $item=new MultimediaItem(700);
+    $media=[];
+    foreach ($mediaSpecs as $spec) {
+        $local=new ChecksumFixtureMedia($spec['id'],$spec['source'],$item,$spec['mime']??'image/png');
+        $local->fileName='equivalent.png';
+        $local->hash=hash('sha256',$localBytes);
+        $local->length=strlen($localBytes);
+        $local->visibility=$spec['public']??true;
+        $local->metadata=$spec['metadata']??[];
+        $local->alternateText=$spec['alt']??null;
+        $local->language=$spec['language']??null;
+        $local->title=$spec['title']??$spec['source'];
+        $media[]=$local;
+    }
+    $item->setMedia($media);
+    $api->items[700]=$item;
+    $controller=new MultimediaController($database,$api);
+    $controller->records=$records;
+    (new ReflectionProperty(IndexController::class,'fileStore'))->setValue($controller,new \Omeka\File\Store\Local($root));
+    $attachments='';
+    foreach ($records as $index=>$record) {
+        $caption=$captions[$index]??'Archival caption '.($index+1).'.';
+        $attachments.='<div class="exhibit-item"><a class="download-file" href="/exhibits/show/synthetic/item/42"><img class="full" src="'.htmlspecialchars($record['file_urls']['thumbnail'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'" alt="Archival image '.($index+1).'"></a><div class="exhibit-item-caption">'.htmlspecialchars($caption,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8').'</div></div>';
+    }
+    $controller->html='<h1>Archival image test</h1><div id="exhibit-blocks"><div class="exhibit-block layout-gallery"><div class="exhibit-items left fullsize captions-center">'.$attachments.'</div><p>Archival narrative.</p></div></div>';
+    return [$controller,$root,$database,$api,$item];
+}
+function cleanupChecksumImageRoot($root) {
+    if (is_file($root.'/original/equivalent.png')) unlink($root.'/original/equivalent.png');
+    if (is_dir($root.'/original')) rmdir($root.'/original');
+    if (is_dir($root)) rmdir($root);
 }
 
 $archive=IndexController::validateEmbedUrl('https://archive.org/embed/synthetic-video-identifier');
@@ -1807,6 +1870,14 @@ $landingBatch=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke
 $landingHtml=$landingBatch['rows'][0]['plan']['blocks'][1]['o:data']['html'];
 multimediaCheck(!$landingBatch['blocked'] && str_contains($landingHtml,'<strong>formatted</strong>') && str_contains($landingHtml,'Curatorial credit and attribution.'),'landing extraction preserves formatted narrative and credits');
 multimediaCheck(!str_contains($landingHtml,'Child page navigation') && !str_contains($landingHtml,'Theme footer') && str_contains($landingHtml,'External image not imported: External landing illustration.'),'landing extraction excludes theme navigation and footer while disclosing external images');
+$landingChoiceBatch=(new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($landingController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1,[hash('sha256','/exhibits/show/synthetic')=>[0=>1781]]);
+multimediaCheck($landingChoiceBatch['blocked'] && str_contains($landingChoiceBatch['rows'][0]['error'],'does not belong to an attachment'),'landing pages reject irrelevant equivalent media selections');
+try {
+    (new ReflectionMethod(IndexController::class,'batchPlan'))->invoke($landingController,'example.omeka.net','/exhibits/show/synthetic','https://example.omeka.net',1,'invalid');
+    throw new RuntimeException('FAIL: batch accepted non-array equivalent media selections');
+} catch (RuntimeException $e) {
+    multimediaCheck(str_contains($e->getMessage(),'selections are invalid'),'batch selections reject a malformed outer value');
+}
 
 $emptyExhibitionController=new MultimediaBatchController(new MultimediaDatabase(),new MultimediaApi(new MultimediaItem(700)));
 $emptyExhibitionController->pages['/exhibits/show/empty']=file_get_contents(__DIR__.'/fixtures/empty-exhibit-blocks.html');
@@ -1878,6 +1949,193 @@ $directImageMedia=array_values(array_filter($directImagePlan['blocks'],fn($block
 multimediaCheck(count($directImagePreview['blocks'][0]['attachments'])===1 && $directImagePreview['blocks'][0]['attachments'][0]['id']===39,'direct download-file image anchors are recognized as archival attachments');
 multimediaCheck($directImageMedia[0]['o:attachment'][0]['o:item']['o:id']===4164 && $directImageMedia[0]['o:attachment'][0]['o:media']['o:id']===4168,'direct image resolves through original PNG provenance rather than the JPEG derivative');
 multimediaCheck(str_contains($directImagePlan['media_resolutions'][0]['method'],'MD5') && str_contains($directImagePlan['media_resolutions'][0]['method'],'SHA-256'),'direct filename-backed image resolution reports checksum evidence');
+
+$archivalFilenames=[
+    'Robe à la Française Date: ca. 1770  Culture: French  Medium: silk, wool & metal (#1).png',
+    'ca. 1805 Culture:French Medium:cotton, wool, metal.png',
+];
+foreach ($archivalFilenames as $index=>$archivalFilename) {
+    $bytes='verified archival PNG '.$index;
+    $thumbnail='https://example.omeka.net/files/thumbnails/archival-'.$index.'.jpg';
+    $original='https://example.omeka.net/files/original/'.rawurlencode($archivalFilename);
+    $record=checksumImageRecord(810+$index,$archivalFilename,$bytes,$thumbnail,$original);
+    [$archivalController,$archivalRoot]=checksumImageController(
+        [$record],
+        [['id'=>820+$index,'source'=>$archivalFilename,'mime'=>'image/png','alt'=>'Archival garment']],
+        $bytes
+    );
+    [, $archivalPlan]=multimediaPlan($archivalController);
+    multimediaCheck($archivalPlan['media_resolutions'][0]['media_id']===820+$index,'Unicode, punctuation, and colon filenames checksum-verify as archival PNG originals');
+    multimediaCheck(str_contains($archivalPlan['media_resolutions'][0]['method'],'SHA-256'),'JPEG thumbnail derivatives do not replace verified PNG original identity');
+    cleanupChecksumImageRoot($archivalRoot);
+}
+
+foreach (['../unsafe.png','..\\unsafe.png','https://evil.example/unsafe.png',"unsafe\n.png"] as $unsafeFilename) {
+    $bytes='unsafe filename image';
+    $record=checksumImageRecord(830,$unsafeFilename,$bytes,'https://example.omeka.net/files/thumbnails/unsafe.jpg','https://example.omeka.net/files/original/actual.png');
+    [$unsafeController,$unsafeRoot]=checksumImageController(
+        [$record],
+        [['id'=>831,'source'=>$unsafeFilename,'mime'=>'image/png']],
+        $bytes
+    );
+    multimediaFailure(fn()=>multimediaPlan($unsafeController),'missing','path-like or URL original_filename metadata is never used as a trusted path or URL');
+    cleanupChecksumImageRoot($unsafeRoot);
+}
+
+$wrongChecksumBytes='different local PNG bytes';
+$expectedChecksumBytes='Classic source PNG bytes';
+$wrongChecksumRecord=checksumImageRecord(
+    840,'shared-archive.png',$expectedChecksumBytes,'https://example.omeka.net/files/thumbnails/shared.jpg',
+    'https://example.omeka.net/files/original/shared-archive.png'
+);
+[$wrongChecksumImageController,$wrongChecksumImageRoot]=checksumImageController(
+    [$wrongChecksumRecord],
+    [['id'=>841,'source'=>'shared-archive.png','mime'=>'image/png']],
+    $wrongChecksumBytes
+);
+multimediaFailure(fn()=>multimediaPlan($wrongChecksumImageController),'missing','identical filenames with different bytes fail Classic MD5 and local SHA-256 verification');
+cleanupChecksumImageRoot($wrongChecksumImageRoot);
+
+$duplicateBytes='identical cothurns archival bytes';
+$duplicateRecords=[
+    checksumImageRecord(154,'cothurns.jpg',$duplicateBytes,'https://example.omeka.net/files/thumbnails/cothurns-154.jpg','https://example.omeka.net/files/original/154/cothurns.jpg','image/jpeg'),
+    checksumImageRecord(178,'cothurns.jpg',$duplicateBytes,'https://example.omeka.net/files/thumbnails/cothurns-178.jpg','https://example.omeka.net/files/original/178/cothurns.jpg','image/jpeg'),
+];
+$duplicateMediaSpecs=[
+    ['id'=>1781,'source'=>'cothurns.jpg','mime'=>'image/jpeg','alt'=>'Cothurns'],
+    ['id'=>1795,'source'=>'cothurns.jpg','mime'=>'image/jpeg','alt'=>'Cothurns'],
+];
+[$duplicateController,$duplicateRoot,$duplicateDatabase,$duplicateApi,$duplicateItem]=checksumImageController($duplicateRecords,$duplicateMediaSpecs,$duplicateBytes,['First cothurns caption.','Second cothurns caption.']);
+try {
+    multimediaPlan($duplicateController);
+    throw new RuntimeException('FAIL: equivalent media were selected without administrator input');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->status==='ambiguous' && $e->remoteFileId===154,'distinct Classic file IDs remain distinct until the attachment-specific candidate is explicitly selected');
+    multimediaCheck(array_column($e->equivalentMediaCandidates,'media_id')===[1781,1795],'preflight identifies every checksum-verified equivalent local media candidate');
+    multimediaCheck(count(array_unique(array_column($e->equivalentMediaCandidates,'sha256')))==1,'equivalent candidates expose independently verified, matching SHA-256 values');
+}
+[$duplicatePreview,$duplicatePlan]=multimediaPlan($duplicateController,null,[0=>1781,1=>1795]);
+$duplicateMediaBlocks=array_values(array_filter($duplicatePlan['blocks'],fn($block)=>$block['o:layout']==='media'));
+multimediaCheck($duplicatePlan['requires_equivalent_media_review'],'explicit equivalent selections require confirmation before creation');
+multimediaCheck(array_column($duplicateMediaBlocks[0]['o:attachment'],'o:media')===[['o:id'=>1781],['o:id'=>1795]],'separate Classic file identities preserve their selected local media and source attachment order');
+multimediaCheck(array_map('strip_tags',array_column($duplicateMediaBlocks[0]['o:attachment'],'o:caption'))===['First cothurns caption.','Second cothurns caption.'],'equivalent selection preserves each source caption in order');
+multimediaCheck(array_column($duplicatePlan['media_resolutions'],'remote_file_id')===[154,178],'preflight diagnostics retain both distinct Classic file IDs');
+multimediaCheck(str_contains($duplicatePlan['media_resolutions'][0]['method'],'Administrator-confirmed'),'selected equivalence is identified in preflight diagnostics');
+
+$equivalentActionApi=new BatchActionApi($duplicateItem);
+$equivalentAction=new BatchActionController($duplicateDatabase,$equivalentActionApi,null,new \Omeka\File\Store\Local($duplicateRoot));
+$equivalentRootPath='/exhibits/show/synthetic';
+$equivalentChildPath=$equivalentRootPath.'/clothing';
+$equivalentAction->pages=[
+    $equivalentRootPath=>'<h1>Synthetic exhibit</h1><div id="content"><p>Introduction.</p><a href="'.$equivalentChildPath.'">Clothing</a></div>',
+    $equivalentChildPath=>$duplicateController->html,
+];
+$equivalentAction->records=$duplicateRecords;
+$equivalentAction->input=new BatchActionParams();
+$equivalentAction->input->query=['source'=>'https://example.omeka.net','exhibit'=>$equivalentRootPath,'mode'=>'batch','site_id'=>1];
+$equivalentReview=$equivalentAction->indexAction()->data;
+multimediaCheck($equivalentReview['batch']['blocked'] && $equivalentReview['batch']['rows'][1]['equivalent_media_candidates'],'batch preflight exposes safe equivalent candidates before any page creation');
+$equivalentChoiceKey=hash('sha256',$equivalentChildPath);
+$equivalentAction->input->query['equivalent_media_choices']=[$equivalentChoiceKey=>[0=>1781,1=>1795]];
+$equivalentReview=$equivalentAction->indexAction()->data;
+multimediaCheck(!$equivalentReview['batch']['blocked'] && $equivalentReview['batch']['requires_equivalent_media_review'],'batch preflight accepts explicit candidate selections but still requires administrator confirmation');
+$equivalentReviewHtml=(new BatchViewRenderer())->render($equivalentReview);
+multimediaCheck(str_contains($equivalentReviewHtml,'MD5') && str_contains($equivalentReviewHtml,'SHA-256'),'preflight displays verified candidate checksums for review');
+$equivalentAction->isPost=true;
+$equivalentAction->input->query['mode']='batch-create';
+$equivalentAction->input->post=[
+    'site_id'=>1,'token'=>$equivalentReview['token'],'confirm'=>'yes',
+    'fingerprint'=>$equivalentReview['batch']['fingerprint'],
+    'equivalent_media_choices'=>[$equivalentChoiceKey=>[0=>1781,1=>1795]],
+];
+$unconfirmedEquivalent=$equivalentAction->indexAction()->data;
+multimediaCheck(str_contains($unconfirmedEquivalent['error'],'Explicitly confirm every checksum-verified equivalent media selection') && !$equivalentActionApi->created,'creation is blocked until equivalent selections are explicitly confirmed');
+$equivalentAction->input->post['review_equivalent_media']='yes';
+$confirmedEquivalent=$equivalentAction->indexAction()->data;
+multimediaCheck(!$confirmedEquivalent['error'] && count($equivalentActionApi->created)===2,'creation revalidates the confirmed equivalent selections before creating exhibition pages');
+cleanupChecksumImageRoot($duplicateRoot);
+
+foreach (['alt','visibility'] as $conflict) {
+    $conflictingSpecs=$duplicateMediaSpecs;
+    if ($conflict==='alt') $conflictingSpecs[1]['alt']='Different description';
+    else $conflictingSpecs[1]['public']=false;
+    [$conflictingController,$conflictingRoot]=checksumImageController([$duplicateRecords[0]],$conflictingSpecs,$duplicateBytes);
+    try {
+        multimediaPlan($conflictingController,null,[0=>1795]);
+        throw new RuntimeException('FAIL: conflicting equivalent media metadata was accepted');
+    } catch (MediaResolutionException $e) {
+        multimediaCheck($e->status==='ambiguous' && !$e->equivalentMediaCandidates,'conflicting accessibility or visibility metadata remains blocked without a selectable equivalent');
+    }
+    cleanupChecksumImageRoot($conflictingRoot);
+}
+
+foreach (['parent mapping','reverse ownership'] as $conflict) {
+    [$conflictingProvenanceController,$conflictingProvenanceRoot,$conflictingProvenanceDatabase,,$conflictingProvenanceItem]=checksumImageController(
+        [$duplicateRecords[0]],$duplicateMediaSpecs,$duplicateBytes
+    );
+    if ($conflict==='parent mapping') {
+        $conflictingProvenanceDatabase->candidateMappings[700]=[['remote_id'=>42],['remote_id'=>43]];
+    } else {
+        $conflictingProvenanceDatabase->candidateOwners[42]=[['item_id'=>700],['item_id'=>701]];
+    }
+    try {
+        (new ReflectionMethod(IndexController::class,'verifiedEquivalentMediaCandidates'))->invoke(
+            $conflictingProvenanceController,'example.omeka.net',42,$conflictingProvenanceItem,
+            $conflictingProvenanceItem->media(),[$duplicateRecords[0]],$duplicateRecords[0],'synthetic-identity',
+            $conflictingProvenanceItem->media()
+        );
+        throw new RuntimeException('FAIL: conflicting equivalent media provenance was accepted');
+    } catch (RuntimeException $e) {
+        multimediaCheck(!str_contains($e->getMessage(),'FAIL:'),'conflicting '.$conflict.' remains blocked');
+    }
+    cleanupChecksumImageRoot($conflictingProvenanceRoot);
+}
+
+$overLimitMediaSpecs=[];
+for ($index=0;$index<9;++$index) {
+    $overLimitMediaSpecs[]=['id'=>1800+$index,'source'=>'cothurns.jpg','mime'=>'image/jpeg','alt'=>'Cothurns'];
+}
+[$overLimitController,$overLimitRoot]=checksumImageController([$duplicateRecords[0]],$overLimitMediaSpecs,$duplicateBytes);
+try {
+    multimediaPlan($overLimitController,null,[0=>1800]);
+    throw new RuntimeException('FAIL: over-budget equivalent media candidates were accepted');
+} catch (MediaResolutionException $e) {
+    multimediaCheck($e->status==='ambiguous' && !$e->equivalentMediaCandidates,'equivalent media candidate limit remains enforced');
+}
+cleanupChecksumImageRoot($overLimitRoot);
+
+$exactIdentityRecord=checksumImageRecord(
+    850,'cothurns.jpg',$duplicateBytes,'https://example.omeka.net/files/thumbnails/exact.jpg',
+    'https://example.omeka.net/files/original/cothurns.jpg','image/jpeg'
+);
+[$exactIdentityController,$exactIdentityRoot]=checksumImageController(
+    [$exactIdentityRecord],
+    [
+        ['id'=>851,'source'=>'https://example.omeka.net/files/original/cothurns.jpg','mime'=>'image/jpeg'],
+        ['id'=>852,'source'=>'cothurns.jpg','mime'=>'image/jpeg'],
+    ],
+    $duplicateBytes
+);
+[, $exactIdentityPlan]=multimediaPlan($exactIdentityController);
+multimediaCheck($exactIdentityPlan['media_resolutions'][0]['media_id']===851,'one exact Classic original-URL identity takes precedence over filename-equivalent candidates');
+cleanupChecksumImageRoot($exactIdentityRoot);
+
+$paginatedBytes='PNG on Classic Files API page two';
+$paginatedRecord=checksumImageRecord(
+    860,'page-two.png',$paginatedBytes,'https://example.omeka.net/files/thumbnails/page-two.jpg',
+    'https://example.omeka.net/files/original/page-two.png'
+);
+[$paginatedImageController,$paginatedImageRoot]=checksumImageController(
+    [$paginatedRecord],
+    [['id'=>861,'source'=>'page-two.png','mime'=>'image/png']],
+    $paginatedBytes
+);
+$firstFilePage=[];
+for ($i=0;$i<50;++$i) $firstFilePage[]=['id'=>900+$i,'item'=>['id'=>42],'file_urls'=>['thumbnail'=>'https://example.omeka.net/files/thumbs/decoy-'.$i.'.jpg']];
+$paginatedImageController->recordsByPage=[1=>$firstFilePage,2=>[$paginatedRecord]];
+[, $paginatedImagePlan]=multimediaPlan($paginatedImageController);
+multimediaCheck($paginatedImagePlan['media_resolutions'][0]['media_id']===861 && count($paginatedImageController->queries)===2,'checksum resolution paginates all Classic file records before deciding a filename is missing');
+cleanupChecksumImageRoot($paginatedImageRoot);
 
 $mixedPdfImageController=$mixedController;
 $mixedPdfImageController->html=str_replace('layout-file','layout-file-text',$mixedController->html);
