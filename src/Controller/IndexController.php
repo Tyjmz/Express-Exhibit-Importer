@@ -85,6 +85,7 @@ class IndexController extends AbstractActionController
         $reportedExhibitCount = null;
         $equivalentMediaCandidates=[]; $equivalentMediaAttachmentIndex=null; $equivalentMediaRemoteFileId=null; $equivalentMediaRemoteItemId=null;
         $equivalentMediaChoices=[];
+        $excludedEmptyPages=[];
         try {
             if (!preg_match('~^https://([a-z0-9][a-z0-9-]*\.omeka\.net)/?$~iD', $source, $m)) {
                 throw new \RuntimeException('Enter an HTTPS Omeka.net site root (no path or API key).');
@@ -120,12 +121,15 @@ class IndexController extends AbstractActionController
                 $equivalentMediaChoices=$mode==='batch-create'
                     ? $this->params()->fromPost('equivalent_media_choices',[])
                     : $this->params()->fromQuery('equivalent_media_choices',[]);
+                $excludedEmptyPages=$mode==='batch-create'
+                    ? $this->params()->fromPost('exclude_empty_pages',[])
+                    : $this->params()->fromQuery('exclude_empty_pages',[]);
                 foreach ($this->api->search('sites')->getContent() as $site) if (!$site->isPublic()) $sites[]=$site;
                 if ($siteId) {
                     $site=$this->api->read('sites',$siteId)->getContent();
                     if ($site->isPublic()) throw new \RuntimeException('Only private sites allowed.');
                     if ($mode==='batch-create' && (!$this->getRequest()->isPost() || !hash_equals($token,(string)$this->params()->fromPost('token','')) || $this->params()->fromPost('confirm')!=='yes')) throw new \RuntimeException('Invalid confirmation.');
-                    $batch=$this->batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices);
+                    $batch=$this->batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices,$excludedEmptyPages);
                     if ($mode==='batch-create') {
                         self::assertBatchReady($batch,(string)$this->params()->fromPost('fingerprint',''));
                         if ($batch['requires_embed_review'] && $this->params()->fromPost('review_embeds')!=='yes') throw new \RuntimeException('Review and explicitly approve every external embed and map or static map fallback before creating pages.');
@@ -133,6 +137,7 @@ class IndexController extends AbstractActionController
                         if ($batch['requires_equivalent_media_review'] && $this->params()->fromPost('review_equivalent_media')!=='yes') throw new \RuntimeException('Explicitly confirm every checksum-verified equivalent media selection before creating pages.');
                         unset($session->token);
                         foreach ($batch['rows'] as $row) {
+                            if (!empty($row['excluded_empty_page'])) continue;
                             $p=$row['plan'];
                             if ($this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$p['slug']])) throw new \RuntimeException('Page conflict during creation.');
                             $page=$this->api->create('site_pages',['o:site'=>['o:id'=>$siteId],'o:title'=>$row['title'],'o:slug'=>$p['slug'],'o:layout'=>'grid','o:layout_data'=>$p['layout_data'],'o:block'=>$p['blocks']])->getContent();
@@ -367,9 +372,10 @@ class IndexController extends AbstractActionController
         }
         throw new \RuntimeException('Existing exhibition links conflict with proposed hierarchy. Review navigation manually; nothing changed.');
     }
-    private function batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices=[])
+    private function batchPlan($host,$path,$source,$siteId,$equivalentMediaChoices=[],$excludedEmptyPages=[])
     {
         if (!is_array($equivalentMediaChoices)) throw new \RuntimeException('Equivalent media selections are invalid; run preflight again.');
+        if (!is_array($excludedEmptyPages)) throw new \RuntimeException('Empty-page exclusions are invalid; run preflight again.');
         $choiceKeys=[];
         foreach ($equivalentMediaChoices as $choiceKey=>$choices) {
             if (!is_string($choiceKey) || !preg_match('~^[a-f0-9]{64}$~D',$choiceKey) || !is_array($choices)) {
@@ -444,6 +450,17 @@ class IndexController extends AbstractActionController
                     if (!$landingHasText && $landingEmbeds && !count(array_filter($landingEmbeds,fn($embed)=>$embed['valid']))) throw new \RuntimeException('No importable substantive content remains; unsupported or empty source content cannot create a title-only page.');
                 } else $plan=$this->plan($preview,$equivalentMediaChoices[$choiceKey]??[]);
                 $requiresEmbedReview=$requiresEmbedReview || !empty($plan['requires_embed_review']);
+                $excludedEmpty=!empty($plan['requires_empty_page_review']) && (($excludedEmptyPages[$choiceKey]??'')==='yes');
+                if ($excludedEmpty) {
+                    $row['excluded_empty_page']=true;
+                    $row['title']=$preview['title'] ?? $row['title'];
+                    $row['plan']=null;
+                    $row['diagnostic_blocks']=[];
+                    $row['media_resolutions']=[];
+                    $row['map_resolutions']=$plan['map_resolutions']??[];
+                    $rows[]=$row;
+                    continue;
+                }
                 $requiresEmptyPageReview=$requiresEmptyPageReview || !empty($plan['requires_empty_page_review']);
                 $plan['slug']='eei-'.substr(strtolower(preg_replace('~[^a-zA-Z0-9-]+~','-',str_replace('/','-',substr($p,strlen('/exhibits/show/'))))),0,80).'-'.substr(hash('sha256',$source.$p),0,10);
                 if (isset($slugs[$plan['slug']]) || $this->db->fetchOne('SELECT id FROM site_page WHERE site_id=? AND slug=?',[$siteId,$plan['slug']])) throw new \RuntimeException('Destination slug already exists.');
@@ -470,6 +487,13 @@ class IndexController extends AbstractActionController
         foreach (array_keys($choiceKeys) as $choiceKey) {
             if (!array_filter($rows,fn($row)=>$row['choice_key']===$choiceKey)) {
                 throw new \RuntimeException('Equivalent media selection does not belong to a discovered page; run preflight again.');
+            }
+        }
+        foreach (array_keys($excludedEmptyPages) as $choiceKey) {
+            if (!is_string($choiceKey) || !preg_match('~^[a-f0-9]{64}$~D',$choiceKey)
+                || ($excludedEmptyPages[$choiceKey]??'')!=='yes'
+                || !array_filter($rows,fn($row)=>$row['choice_key']===$choiceKey && !empty($row['excluded_empty_page']))) {
+                throw new \RuntimeException('Empty-page exclusion is invalid or does not belong to a genuinely empty page.');
             }
         }
         $fingerprintRows=$rows;
@@ -1987,7 +2011,6 @@ class IndexController extends AbstractActionController
         $parts=parse_url($audioUrl);
         if ($parts===false || strtolower($parts['scheme']??'')!=='https' || !isset($parts['host'])
             || isset($parts['user']) || isset($parts['pass']) || isset($parts['port']) || isset($parts['fragment'])
-            || strtolower($parts['host'])!==strtolower($host)
             || !preg_match('~\.mp3$~iD',rawurldecode($parts['path']??''))) {
             throw new MediaResolutionException('Missing audio media: the source is not a validated HTTPS MP3 URL.','missing',0,[],'audio');
         }
@@ -2183,11 +2206,39 @@ class IndexController extends AbstractActionController
         if ($filenameCandidates) {
             $candidates=$filenameCandidates;
         }
-        if (count($candidates)>8) {
-            throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
-        }
         if (!$candidates) {
             throw new MediaResolutionException('Missing PDF media: no local filename-backed PDF candidates are available.','missing',0,[],'pdf');
+        }
+        $identityCandidates=[];
+        foreach ($candidates as $candidate) {
+            $itemId=(int)$candidate['item_id'];
+            $mappings=$this->db->fetchAllAssociative(
+                'SELECT DISTINCT r.remote_id FROM omekaimport_record r INNER JOIN item i ON i.id = r.item_id WHERE r.item_id = ? AND r.endpoint IN (?, ?) AND r.remote_type = ?',
+                [$itemId,$source.'/api',$source.'/api/','item']
+            );
+            $remoteIds=[];
+            foreach ($mappings as $mapping) {
+                if (isset($mapping['remote_id']) && ctype_digit((string)$mapping['remote_id'])) $remoteIds[(int)$mapping['remote_id']]=true;
+            }
+            if (count($remoteIds)!==1) continue;
+            $remoteId=(int)array_key_first($remoteIds);
+            if ($expectedRemoteItemId!==null && $remoteId!==$expectedRemoteItemId) continue;
+            foreach ($this->remoteFiles($host,$remoteId) as $file) {
+                $signals=[];
+                if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                foreach ($signals as $signal) {
+                    $fileIdentity=self::describePdfSourceUrl($signal);
+                    if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                        $identityCandidates[$candidate['media_id']]=$candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if ($identityCandidates) $candidates=$identityCandidates;
+        if (count($candidates)>8) {
+            throw new \RuntimeException('PDF checksum fallback exceeded its local candidate limit.');
         }
         $matches=[];
         $this->pdfFallbackActive=true;
@@ -2220,9 +2271,24 @@ class IndexController extends AbstractActionController
                 }
                 $files=$this->remoteFiles($host,$remoteId);
                 $fileMatches=[];
+                $identityMatches=[];
                 foreach ($files as $file) {
-                    if (($file['original_filename']??null)!==$filename) continue;
-                    $fileMatches[]=$file;
+                    $exactIdentity=false;
+                    $signals=[];
+                    if (is_string($file['original_filename']??null) && str_contains((string)$file['original_filename'],'://')) $signals[]=(string)$file['original_filename'];
+                    array_push($signals,...self::fileUrlValues($file['file_urls']['original']??null));
+                    foreach ($signals as $signal) {
+                        $fileIdentity=self::describePdfSourceUrl($signal);
+                        if ($fileIdentity['valid'] && $fileIdentity['identity']===$sourceInfo['identity']) {
+                            $exactIdentity=true;
+                            break;
+                        }
+                    }
+                    if ($exactIdentity) $identityMatches[]=$file;
+                    elseif (($file['original_filename']??null)===$filename) $fileMatches[]=$file;
+                }
+                if ($identityMatches) {
+                    $fileMatches=$identityMatches;
                 }
                 if (count($fileMatches)>1) continue;
                 if (!$fileMatches) continue;
