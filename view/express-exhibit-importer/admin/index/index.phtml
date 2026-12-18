@@ -27,6 +27,16 @@
 <?php if ($preview['resolved_url']!==$preview['url']): ?><p>Resolved page: <a href="<?= $e($preview['resolved_url']) ?>"><?= $e($preview['resolved_url']) ?></a></p><?php endif; ?>
 <?php if ($preview['embeds']): ?><h3>External embeds require review</h3><p>No source iframe will be imported. Validated TimelineJS and Internet Archive videos use descriptive external links because this importer has no secure native Omeka S rendering block for them. Unsupported content is not preserved.</p><ul><?php foreach ($preview['embeds'] as $embed): ?><li><?= $e($embed['provider']) ?> — <?= $e($embed['title']) ?> — <?= $embed['valid']?'Validated link fallback: '. $e($embed['url']):'Not imported: '.$e($embed['reason']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 <?php foreach ($preview['standalone_attachments']??[] as $attachment): ?><p>Unresolved <?= $e(strtoupper($attachment['type'])) ?> attachment — <?= $e($attachment['title']) ?> — <?= $e($attachment['reason']) ?></p><?php endforeach; ?>
+<?php if (!$plan && $equivalentMediaCandidates && $equivalentMediaAttachmentIndex!==null): ?>
+<form method="get" action="<?= $e($action) ?>">
+<input type="hidden" name="source" value="<?= $e($source) ?>"><input type="hidden" name="mode" value="preview"><input type="hidden" name="page" value="<?= $e(parse_url($preview['url'],PHP_URL_PATH)) ?>">
+<fieldset><legend>Verified equivalent media candidates for attachment <?= $e($equivalentMediaAttachmentIndex+1) ?></legend>
+<p>Classic item <?= $e($equivalentMediaRemoteItemId) ?>, file <?= $e($equivalentMediaRemoteFileId) ?> matches these checksum-verified local records. Review all candidates; no candidate is selected automatically.</p>
+<?php foreach ($equivalentMediaCandidates as $candidate): ?>
+<label><input type="radio" name="equivalent_media_choices[<?= $e($equivalentMediaAttachmentIndex) ?>]" value="<?= $e($candidate['media_id']) ?>" <?= (string)($equivalentMediaChoices[$equivalentMediaAttachmentIndex]??'')===(string)$candidate['media_id']?'checked':'' ?> required> Local media <?= $e($candidate['media_id']) ?> — <?= $e($candidate['mime_type']) ?>, <?= $e($candidate['size']) ?> bytes, MD5 <?= $e($candidate['md5']) ?>, SHA-256 <?= $e($candidate['sha256']) ?>, <?= $candidate['is_public']?'public':'private' ?>; title: <?= $e($candidate['title']) ?>; alt text: <?= $e($candidate['alt_text'] ?: '(none)') ?>; language: <?= $e($candidate['language'] ?: '(none)') ?></label> <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidate['media_id'],'action'=>'show'])) ?>">Open media <?= $e($candidate['media_id']) ?></a><br>
+<?php endforeach; ?>
+<button>Re-run preflight with this explicit selection</button></fieldset></form>
+<?php endif; ?>
 <p>Detected container: <code><?= $e($preview['selector']) ?></code>. Candidate blocks: <?= count($preview['blocks']) ?>. Broad containers may include navigation; extraction is not yet verified. Up to 50 blocks are shown.</p>
 <?php foreach ($preview['blocks'] as $i=>$b): ?>
 <section style="margin:1em 0;padding:1em;border:1px solid #ccc;overflow-wrap:anywhere">
@@ -64,8 +74,10 @@
 <?php if ($sites): ?>
 <form method="post" action="<?= $e($action.'?'.http_build_query(['mode'=>'create','source'=>$source,'page'=>parse_url($preview['url'],PHP_URL_PATH)])) ?>">
 <input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($plan['fingerprint']) ?>">
+<?php if (is_array($equivalentMediaChoices)): foreach ($equivalentMediaChoices as $choiceIndex=>$choiceId): ?><input type="hidden" name="equivalent_media_choices[<?= $e($choiceIndex) ?>]" value="<?= $e($choiceId) ?>"><?php endforeach; endif; ?>
 <label for="eei-site">Private destination site</label><select id="eei-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>"><?= $e($site->title()) ?></option><?php endforeach; ?></select>
 <label><input type="checkbox" name="confirm" value="yes" required> Create one new page; I have reviewed the source and matches.</label>
+<?php if ($plan['requires_equivalent_media_review']): ?><label><input type="checkbox" name="review_equivalent_media" value="yes" required> I explicitly selected and reviewed every checksum-verified equivalent media candidate.</label><?php endif; ?>
 <?php if ($plan['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed fallback and map or static map fallback, including the basemap and accessible location list.</label><?php endif; ?>
 <?php if (!empty($plan['requires_empty_page_review'])): ?><label><input type="checkbox" name="allow_empty_page" value="yes" required> The source exhibit-blocks container is genuinely empty; I explicitly approve creating a title-only page without inventing or discarding extracted content.</label><?php endif; ?><button type="submit">Create test page</button>
 </form><?php else: ?><p>No private destination sites found.</p><?php endif; ?>
@@ -77,6 +89,20 @@
 <?php foreach (['source'=>$source,'mode'=>'batch','exhibit'=>$path] as $k=>$v): ?><input type="hidden" name="<?= $e($k) ?>" value="<?= $e($v) ?>"><?php endforeach; ?>
 <label for="batch-site">Private destination site</label><select id="batch-site" name="site_id" required><option value="">Select a site</option><?php foreach ($sites as $site): ?><option value="<?= $e($site->id()) ?>" <?= $siteId===$site->id()?'selected':'' ?>><?= $e($site->title()) ?></option><?php endforeach; ?></select><button>Run preflight</button></form>
 <?php if ($batch): ?><p>Candidate pages: <?= count($batch['rows']) ?>. Discovery is limited to links on the resolved exhibition page; verify completeness. Existing single-page test imports may have different slugs.</p>
+<?php $equivalentRows=array_values(array_filter($batch['rows'],fn($row)=>!empty($row['equivalent_media_candidates']))); ?>
+<?php if ($equivalentRows): ?>
+<form method="get" action="<?= $e($action) ?>">
+<input type="hidden" name="source" value="<?= $e($source) ?>"><input type="hidden" name="mode" value="batch"><input type="hidden" name="exhibit" value="<?= $e($path) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>">
+<?php if (is_array($equivalentMediaChoices)): foreach ($equivalentMediaChoices as $choiceKey=>$choices): if (!is_array($choices)) continue; foreach ($choices as $choiceIndex=>$choiceId): $active=false; foreach ($equivalentRows as $equivalentRow) if ($equivalentRow['choice_key']===$choiceKey && (string)$equivalentRow['equivalent_media_attachment_index']===(string)$choiceIndex) $active=true; if (!$active): ?><input type="hidden" name="equivalent_media_choices[<?= $e($choiceKey) ?>][<?= $e($choiceIndex) ?>]" value="<?= $e($choiceId) ?>"><?php endif; endforeach; endforeach; endif; ?>
+<?php foreach ($equivalentRows as $equivalentRow): ?>
+<fieldset><legend><?= $e($equivalentRow['title']) ?> — Classic item <?= $e($equivalentRow['equivalent_remote_item_id']) ?>, file <?= $e($equivalentRow['equivalent_remote_file_id']) ?>, attachment <?= $e($equivalentRow['equivalent_media_attachment_index']+1) ?></legend>
+<p>Every listed candidate passed source-provenance, ownership, MIME, size, MD5, local SHA-256, visibility, metadata, and accessibility compatibility checks. Select one explicitly.</p>
+<?php foreach ($equivalentRow['equivalent_media_candidates'] as $candidate): $selectedChoice=$equivalentMediaChoices[$equivalentRow['choice_key']][$equivalentRow['equivalent_media_attachment_index']]??null; ?>
+<label><input type="radio" name="equivalent_media_choices[<?= $e($equivalentRow['choice_key']) ?>][<?= $e($equivalentRow['equivalent_media_attachment_index']) ?>]" value="<?= $e($candidate['media_id']) ?>" <?= (string)$selectedChoice===(string)$candidate['media_id']?'checked':'' ?> required> Local media <?= $e($candidate['media_id']) ?> — <?= $e($candidate['mime_type']) ?>, <?= $e($candidate['size']) ?> bytes, MD5 <?= $e($candidate['md5']) ?>, SHA-256 <?= $e($candidate['sha256']) ?>, <?= $candidate['is_public']?'public':'private' ?>; title: <?= $e($candidate['title']) ?>; alt text: <?= $e($candidate['alt_text'] ?: '(none)') ?>; language: <?= $e($candidate['language'] ?: '(none)') ?></label> <a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidate['media_id'],'action'=>'show'])) ?>">Open media <?= $e($candidate['media_id']) ?></a><br>
+<?php endforeach; ?></fieldset>
+<?php endforeach; ?>
+<button>Use selections and rerun preflight</button></form>
+<?php endif; ?>
 <?php foreach ($batch['rows'] as $row): ?>
 <section>
 <h3><?= $e($row['title']) ?></h3><a href="<?= $e($row['url']) ?>">Original page</a>
@@ -86,6 +112,7 @@
 <?php foreach ($row['unsupported_media']??[] as $unsupported): ?><p>Unsupported <?= $e(strtoupper($unsupported['type'])) ?> attachment — <?= $e($unsupported['title']) ?>. Import is blocked for safety.</p><?php endforeach; ?>
 <?php if ($row['error']): ?>
 <p>Blocked: <?= $e($row['error']) ?></p>
+<?php if ($row['equivalent_media_candidates']): ?><p>All candidates below are checksum-verified equivalents. Select one in the form above; source attachment order and caption remain unchanged.</p><?php endif; ?>
 <?php if ($row['media_resolution_status']): ?>
 <p><?= $e(strtoupper($row['media_type'] ?? 'media')) ?> <?= $row['media_resolution_status']==='ambiguous'?'has ambiguous media candidates':'has no exact media match' ?><?php if ($row['local_item_id']): ?> — local item <a href="<?= $e($this->url('admin/id',['controller'=>'item','id'=>$row['local_item_id'],'action'=>'show'])) ?>">Local item <?= $e($row['local_item_id']) ?></a><?php endif; ?><?php if ($row['media_candidates']): ?> — candidate media: <?php foreach ($row['media_candidates'] as $candidateId): ?><a href="<?= $e($this->url('admin/id',['controller'=>'media','id'=>$candidateId,'action'=>'show'])) ?>"><?= $e($candidateId) ?></a> <?php endforeach; ?><?php else: ?> — no candidate media IDs<?php endif; ?></p>
 <?php endif; ?>
@@ -105,7 +132,16 @@
 <?php endif; ?>
 </section>
 <?php endforeach; ?>
-<?php if ($mode==='batch' && !$batch['blocked']): ?><form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>"><input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>"><label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label><?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed fallback and map or static map fallback, including the basemap and accessible location list.</label><?php endif; ?><?php if ($batch['requires_empty_page_review']): ?><label><input type="checkbox" name="allow_empty_pages" value="yes" required> I explicitly approve title-only pages only where preflight verified an empty source exhibit-blocks container.</label><?php endif; ?><button>Create exhibition pages</button></form><?php elseif ($batch['blocked']): ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
+<?php if ($mode==='batch' && !$batch['blocked']): ?>
+<form method="post" action="<?= $e($action.'?'.http_build_query(['source'=>$source,'mode'=>'batch-create','exhibit'=>$path])) ?>">
+<input type="hidden" name="site_id" value="<?= $e($siteId) ?>"><input type="hidden" name="token" value="<?= $e($token) ?>"><input type="hidden" name="fingerprint" value="<?= $e($batch['fingerprint']) ?>">
+<?php if (is_array($equivalentMediaChoices)): foreach ($equivalentMediaChoices as $choiceKey=>$choices): if (!is_array($choices)) continue; foreach ($choices as $choiceIndex=>$choiceId): ?><input type="hidden" name="equivalent_media_choices[<?= $e($choiceKey) ?>][<?= $e($choiceIndex) ?>]" value="<?= $e($choiceId) ?>"><?php endforeach; endforeach; endif; ?>
+<label><input type="checkbox" name="confirm" value="yes" required> I reviewed all candidate pages and accept sequential creation without automatic rollback.</label>
+<?php if ($batch['requires_embed_review']): ?><label><input type="checkbox" name="review_embeds" value="yes" required> I reviewed every external embed fallback and map or static map fallback, including the basemap and accessible location list.</label><?php endif; ?>
+<?php if ($batch['requires_empty_page_review']): ?><label><input type="checkbox" name="allow_empty_pages" value="yes" required> I explicitly approve title-only pages only where preflight verified an empty source exhibit-blocks container.</label><?php endif; ?>
+<?php if ($batch['requires_equivalent_media_review']): ?><label><input type="checkbox" name="review_equivalent_media" value="yes" required> I explicitly selected and reviewed every checksum-verified equivalent media candidate.</label><?php endif; ?>
+<button>Create exhibition pages</button></form>
+<?php elseif ($batch['blocked']): ?><p>Creation blocked; no pages created.</p><?php endif; ?><?php endif; ?><?php endif; ?>
 <?php if ($mode==='batch-create'): ?><h2>Batch creation results</h2><p><?= count($batchCreated) ?> pages created. Navigation unchanged. If an error occurred, inspect these pages before retrying.</p><ul><?php foreach ($batchCreated as $r): ?><li><?= $e($r['title']) ?> — page ID <?= $e($r['id']) ?></li><?php endforeach; ?></ul><?php endif; ?>
 
 <?php if ($mode==='navigation' && !$error): ?>
